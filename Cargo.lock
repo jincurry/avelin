@@ -592,7 +592,9 @@ version = "0.1.0-preview.1"
 dependencies = [
  "anyhow",
  "avelin-core",
+ "avelin-macos",
  "clap",
+ "semver",
  "serde",
  "serde_json",
  "toml 0.9.12+spec-1.1.0",
@@ -624,6 +626,33 @@ dependencies = [
  "sha2 0.10.9",
  "uuid",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "avelin-mac"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "avelin-core",
+ "avelin-macos",
+ "avelin-ui",
+ "clap",
+ "semver",
+ "serde_json",
+]
+
+[[package]]
+name = "avelin-macos"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "avelin-core",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

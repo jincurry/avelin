@@ -19,7 +19,20 @@ pub(super) fn connected(
     Sender<UiSnapshot>,
     Sender<UiResponse>,
 ) {
-    let fixture = Fixture::with_options(cx, options);
+    connected_on(cx, options, super::Platform::Windows)
+}
+
+pub(super) fn connected_on(
+    cx: &mut TestAppContext,
+    options: UiOptions,
+    platform: super::Platform,
+) -> (
+    Fixture,
+    Receiver<UiCommand>,
+    Sender<UiSnapshot>,
+    Sender<UiResponse>,
+) {
+    let fixture = Fixture::on_platform(cx, options, platform);
     let (commands, command_rx) = mpsc::channel();
     let (snapshot_tx, snapshots) = mpsc::channel();
     let (response_tx, responses) = mpsc::channel();

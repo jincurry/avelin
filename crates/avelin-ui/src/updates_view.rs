@@ -57,22 +57,35 @@ impl InstallerView {
             }))
             .rounded_md()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            .when_some(self.state.update_detail(), |container, detail| {
-                container.child(
-                    div()
-                        .id("update-detail")
-                        .role(Role::Status)
-                        .aria_label(detail.to_owned())
-                        .map(|container| {
-                            #[cfg(test)]
-                            let container = container.test_support();
-                            container
-                        })
-                        .text_sm()
-                        .whitespace_normal()
-                        .child(detail.to_owned()),
-                )
-            })
+            .when_some(
+                self.state
+                    .update_detail()
+                    .filter(|detail| !detail.is_empty()),
+                |container, detail| {
+                    let detail = if self.macos() {
+                        detail
+                            .split_once(" / ")
+                            .map(|(zh, en)| self.localized(zh, en))
+                            .unwrap_or_else(|| detail.to_owned())
+                    } else {
+                        detail.to_owned()
+                    };
+                    container.child(
+                        div()
+                            .id("update-detail")
+                            .role(Role::Status)
+                            .aria_label(detail.clone())
+                            .map(|container| {
+                                #[cfg(test)]
+                                let container = container.test_support();
+                                container
+                            })
+                            .text_sm()
+                            .whitespace_normal()
+                            .child(detail),
+                    )
+                },
+            )
             .when(self.state.update_launched(), |container| {
                 container.child(div().text_sm().child(self.localized(
                     "请在新窗口中确认升级。此维护窗口可以关闭。",

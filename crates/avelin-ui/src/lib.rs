@@ -16,7 +16,7 @@ pub use avelin_core::protocol::{
     TaskCommand as UiCommand, TaskPhase as UiPhase, TaskResponse as UiResponse,
     TaskSnapshot as UiSnapshot,
 };
-pub use view::{run, run_connected, run_smoke};
+pub use view::{run, run_connected, run_macos_connected, run_macos_smoke, run_smoke};
 
 /// A host-validated component. Text pairs are Chinese and English respectively.
 /// `installed` is the receipt baseline, not a prediction about a running task.

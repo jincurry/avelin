@@ -28,6 +28,8 @@ fn local_asset(base: &Path, relative: &Path) -> Result<PathBuf> {
     let text = relative.to_str().context("UI asset path must be Unicode")?;
     let normalized = relative_path(text)
         .context("UI assets must be relative paths inside the config directory")?;
+    #[cfg(unix)]
+    let normalized = normalized.replace('\\', "/");
     let path = base.join(normalized);
     reject_reparse(&std::path::absolute(&path)?)?;
     Ok(path)

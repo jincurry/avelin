@@ -1,18 +1,30 @@
 mod build_output;
+#[cfg(windows)]
 mod components;
+#[cfg(windows)]
 mod config;
+#[cfg(windows)]
 mod diagnose;
+#[cfg(windows)]
 mod init;
+#[cfg(any(target_os = "macos", test))]
+mod mac;
+#[cfg(windows)]
 mod native_builder;
+mod platform;
 mod presentation_config;
+#[cfg(windows)]
 mod update;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use std::{io::Read, path::PathBuf};
 
 #[derive(Parser)]
-#[command(version, about = "Avelin Windows installer builder")]
+#[command(version, about = "Avelin native installer builder")]
 struct Args {
+    /// Defaults to the current system. Use a matching native build host.
+    #[arg(long, value_enum, global = true)]
+    target: Option<platform::Target>,
     #[command(subcommand)]
     command: Command,
 }
@@ -47,12 +59,15 @@ enum Command {
         name: String,
         #[arg(long)]
         app_version: String,
-        /// Existing application entry relative to the payload directory.
-        #[arg(long)]
-        entry: String,
+        /// Windows entry relative to the payload directory.
+        #[arg(long, required_unless_present = "bundle", conflicts_with = "bundle")]
+        entry: Option<String>,
         /// Existing payload directory; relative paths are resolved from the working directory.
+        #[arg(long, required_unless_present = "bundle", conflicts_with = "bundle")]
+        payload: Option<PathBuf>,
+        /// macOS application bundle.
         #[arg(long)]
-        payload: PathBuf,
+        bundle: Option<PathBuf>,
     },
     /// Replay decoded backend events through the shared state mapping (no installation).
     Replay {
@@ -90,7 +105,7 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Build a new unsigned Setup using colocated or explicitly supplied components.
+    /// Build a Windows Setup.exe or macOS DMG using matching native components.
     Build {
         #[arg(long)]
         config: PathBuf,
@@ -104,14 +119,20 @@ enum Command {
     },
 }
 fn main() -> Result<()> {
-    match Args::parse().command {
+    let args = Args::parse();
+    let target = args.target.unwrap_or_else(platform::Target::native);
+    target.require_host()?;
+    match args.command {
+        #[cfg(windows)]
         Command::UpdateFeed {
             setup,
             setup_url,
             channel,
             output,
         } => update::publish(&setup, &setup_url, &channel, &output)?,
+        #[cfg(windows)]
         Command::UpdateCheck { setup, download } => update::check(&setup, download.as_deref())?,
+        #[cfg(windows)]
         Command::Init {
             directory,
             app_id,
@@ -119,6 +140,7 @@ fn main() -> Result<()> {
             app_version,
             entry,
             payload,
+            bundle: _,
         } => println!(
             "{}",
             serde_json::to_string_pretty(&init::create(init::Options {
@@ -126,8 +148,8 @@ fn main() -> Result<()> {
                 app_id,
                 name,
                 app_version,
-                entry,
-                payload,
+                entry: entry.context("Windows init requires --entry and --payload")?,
+                payload: payload.context("Windows init requires --payload")?,
             })?)?
         ),
         Command::Replay {
@@ -158,10 +180,12 @@ fn main() -> Result<()> {
                 }))?
             );
         }
+        #[cfg(windows)]
         Command::Diagnose { session } => println!(
             "{}",
             serde_json::to_string_pretty(&diagnose::inspect(&session)?)?
         ),
+        #[cfg(windows)]
         Command::Recover {
             session,
             setup,
@@ -199,16 +223,86 @@ fn main() -> Result<()> {
                 .context("run recovery through original Setup")?;
             std::process::exit(status.code().unwrap_or(1));
         }
+        #[cfg(windows)]
         Command::Check { config } => {
             let (_, manifest) = config::load(&config)?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
         }
+        #[cfg(windows)]
         Command::Build {
             config,
             output,
             runtime,
             rust_worker,
         } => native_builder::build(&config, &output, runtime, rust_worker)?,
+        #[cfg(target_os = "macos")]
+        Command::Init {
+            directory,
+            app_id,
+            name,
+            app_version,
+            bundle,
+            ..
+        } => mac::init(
+            &directory,
+            &app_id,
+            &name,
+            &app_version,
+            &bundle.context("Mac init requires --bundle <application.app>")?,
+        )?,
+        #[cfg(target_os = "macos")]
+        Command::Check { config } => {
+            println!("{}", serde_json::to_string_pretty(&mac::check(&config)?)?)
+        }
+        #[cfg(target_os = "macos")]
+        Command::Build {
+            config,
+            output,
+            runtime,
+            rust_worker,
+        } => {
+            ensure!(rust_worker.is_none(), "--rust-worker is Windows-only");
+            mac::build(&config, &output, runtime)?;
+        }
+        #[cfg(target_os = "macos")]
+        Command::UpdateFeed {
+            setup,
+            setup_url,
+            channel,
+            output,
+        } => {
+            let release = avelin_macos::update::publish(&setup, &setup_url, &channel)?;
+            build_output::write_new_file(&output, &serde_json::to_vec_pretty(&release)?)?;
+            println!(
+                "{}",
+                serde_json::json!({"status":"created","feed":output,"release":release})
+            );
+        }
+        #[cfg(target_os = "macos")]
+        Command::UpdateCheck { setup, download } => {
+            use avelin_macos::update;
+            let manifest = update::inspect_image(&setup)?;
+            if let Some(release) = update::check(&manifest)? {
+                if let Some(path) = download {
+                    update::download(&manifest, &release, &path)?;
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"downloaded","setup":path,"release":release})
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"available","release":release})
+                    );
+                }
+            } else {
+                println!("{}", serde_json::json!({"status":"up_to_date"}));
+            }
+        }
+        #[cfg(not(windows))]
+        _ => anyhow::bail!(
+            "For macOS maintenance, run the packaged avelin-mac with --inspect or --silent --operation recover"
+        ),
     }
     Ok(())
 }

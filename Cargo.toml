@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/avelin-cli", "apps/avelin-app", "crates/avelin-core", "crates/avelin-ui", "crates/avelin-engine"]
+members = ["apps/avelin-cli", "apps/avelin-app", "apps/avelin-mac", "crates/avelin-core", "crates/avelin-ui", "crates/avelin-engine", "crates/avelin-macos"]
 default-members = ["apps/avelin-cli", "apps/avelin-app", "crates/avelin-core", "crates/avelin-engine"]
 
 [workspace.package]

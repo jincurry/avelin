@@ -33,6 +33,14 @@ impl Fixture {
     }
 
     pub(super) fn with_options(cx: &mut TestAppContext, options: UiOptions) -> Self {
+        Self::on_platform(cx, options, super::Platform::Windows)
+    }
+
+    pub(super) fn on_platform(
+        cx: &mut TestAppContext,
+        options: UiOptions,
+        platform: super::Platform,
+    ) -> Self {
         options
             .presentation
             .validate()
@@ -42,7 +50,8 @@ impl Fixture {
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
-                let entity = cx.new(|cx| InstallerView::new(options, None, logo, None, window, cx));
+                let entity = cx
+                    .new(|cx| InstallerView::new(options, None, logo, None, platform, window, cx));
                 view = Some(entity.clone());
                 cx.new(|cx| Root::new(entity, window, cx))
             })

@@ -9,6 +9,83 @@ use gpui_kit::{
 };
 use std::sync::mpsc::TryRecvError;
 
+#[gpui_kit::test]
+fn mac_install_and_upgrade_are_fixed_and_do_not_offer_shell_actions(cx: &mut TestAppContext) {
+    for operation in [Operation::Install, Operation::Upgrade] {
+        let (fixture, commands, snapshots, _responses) = super::operation_view_tests::connected_on(
+            cx,
+            UiOptions {
+                install_dir: "/test-home/Applications".into(),
+                previous_version: Some("1.0.0".into()),
+                ..options(operation)
+            },
+            super::Platform::MacOS,
+        );
+        cx.update_window(fixture.window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            for id in ["browse", "desktop", "start-menu", "maintenance-uninstall"] {
+                assert!(window.try_find(id).is_none());
+            }
+            window.click("consent", cx);
+            window.click("start", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("cancel").is_none());
+        })
+        .unwrap();
+        assert!(matches!(commands.try_recv().unwrap(), UiCommand::Start {
+            operation: Some(op), selected_components: Some(ids), install_dir,
+            desktop_shortcut: false, start_menu_shortcut: false, ..
+        } if op == operation && ids == ["core"] && install_dir == std::path::Path::new("/test-home/Applications")));
+        snapshots
+            .send(crate::UiSnapshot {
+                phase: UiPhase::Succeeded,
+                ..Default::default()
+            })
+            .unwrap();
+        fixture.update(cx, |view, _, cx| {
+            view.poll(cx);
+            assert!(!view.shows_launch());
+            assert!(view.may_close(cx));
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn mac_uninstall_requires_fresh_consent_even_without_optional_components(cx: &mut TestAppContext) {
+    let (fixture, commands, _snapshots, _responses) = super::operation_view_tests::connected_on(
+        cx,
+        UiOptions {
+            operation: Operation::Repair,
+            install_dir: "/test-home/Applications".into(),
+            ..UiOptions::default()
+        },
+        super::Platform::MacOS,
+    );
+    cx.update_window(fixture.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("maintenance-modify").is_none());
+        window.click("consent", cx);
+        window.click("maintenance-uninstall", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("consent").checked(), Some(false));
+        assert_eq!(window.find("start").label(), Some("卸载"));
+        assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+        window.click("consent", cx);
+        window.click("start", cx);
+    })
+    .unwrap();
+    assert!(matches!(
+        commands.try_recv().unwrap(),
+        UiCommand::Start {
+            operation: Some(Operation::Uninstall),
+            selected_components: None,
+            desktop_shortcut: false,
+            start_menu_shortcut: false,
+            ..
+        }
+    ));
+}
+
 fn options(operation: Operation) -> UiOptions {
     UiOptions {
         operation,

@@ -195,7 +195,8 @@ pub fn load(config_path: &Path) -> Result<(PathBuf, Manifest)> {
 
 /// `init` validates serialized TOML through exactly the same path as `check`.
 pub(crate) fn load_text(config_directory: &Path, text: &str) -> Result<(PathBuf, Manifest)> {
-    let cfg: Config = toml::from_str(text)
+    let cfg: Config = crate::platform::select_config(text, false)?
+        .try_into()
         .context("parse avelin.toml; check section names and TOML string quoting")?;
     ensure!(
         matches!(cfg.schema_version, SCHEMA_VERSION | CONFIG_SCHEMA_VERSION),

@@ -1,5 +1,9 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc::TryRecvError};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc::TryRecvError,
+};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
@@ -27,6 +31,17 @@ mod components_view;
 
 #[path = "updates_view.rs"]
 mod updates_view;
+
+#[path = "macos_view.rs"]
+mod macos_view;
+
+/// The host selects the deployment UI, independently of the OS that runs
+/// the headless test suite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Platform {
+    Windows,
+    MacOS,
+}
 
 #[cfg(test)]
 #[path = "updates_view_tests.rs"]
@@ -104,24 +119,40 @@ fn directory_context_menu(
 
 /// Opens an explicitly labelled demonstration. No filesystem changes are made.
 pub fn run(options: UiOptions) -> Result<(), UiError> {
-    run_inner(options, None, None)
+    run_inner(options, None, None, Platform::Windows, None)
 }
 
 /// Opens only the file-free demonstration and exits after the given duration.
 /// Intended for an observable native startup probe, not visual acceptance.
 pub fn run_smoke(options: UiOptions, duration: Duration) -> Result<(), UiError> {
-    run_inner(options, None, Some(duration))
+    run_inner(options, None, Some(duration), Platform::Windows, None)
 }
 
 /// Opens a view driven by the host coordinator. Only the host sends real results.
 pub fn run_connected(options: UiOptions, bridge: UiBridge) -> Result<(), UiError> {
-    run_inner(options, Some(bridge), None)
+    run_inner(options, Some(bridge), None, Platform::Windows, None)
+}
+
+/// The macOS coordinator installs entire app bundles into ~/Applications.
+pub fn run_macos_connected(
+    options: UiOptions,
+    bridge: UiBridge,
+    closing: Arc<AtomicBool>,
+) -> Result<(), UiError> {
+    run_inner(options, Some(bridge), None, Platform::MacOS, Some(closing))
+}
+
+/// Show the macOS install surface with no deployment channel, then quit.
+pub fn run_macos_smoke(options: UiOptions, duration: Duration) -> Result<(), UiError> {
+    run_inner(options, None, Some(duration), Platform::MacOS, None)
 }
 
 fn run_inner(
     options: UiOptions,
     bridge: Option<UiBridge>,
     smoke_duration: Option<Duration>,
+    platform: Platform,
+    closing: Option<Arc<AtomicBool>>,
 ) -> Result<(), UiError> {
     // Reject configuration errors before creating GPUI or a native window.
     options
@@ -151,6 +182,16 @@ fn run_inner(
             .run(move |cx| {
                 gpui_kit::init(cx);
                 cx.bind_keys([KeyBinding::new("escape", Escape, Some("AvelinInstaller"))]);
+                if platform == Platform::MacOS {
+                    cx.activate(true);
+                }
+                if let Some(token) = closing.as_ref().cloned() {
+                    cx.on_app_quit(move |_| {
+                        token.store(true, Ordering::Release);
+                        std::future::ready(())
+                    })
+                    .detach();
+                }
                 let window_options = WindowOptions {
                     window_bounds: Some(WindowBounds::centered(size(px(680.), px(540.)), cx)),
                     window_min_size: Some(size(px(600.), px(500.))),
@@ -183,7 +224,17 @@ fn run_inner(
                         );
                     }
                     let view = cx.new(|cx| {
-                        InstallerView::new(options, bridge, logo, probe_started, window, cx)
+                        let mut view = InstallerView::new(
+                            options,
+                            bridge,
+                            logo,
+                            probe_started,
+                            platform,
+                            window,
+                            cx,
+                        );
+                        view.closing = closing;
+                        view
                     });
                     if let Some(duration) = smoke_duration {
                         let mut probe_window = window.to_async(cx);
@@ -199,6 +250,12 @@ fn run_inner(
                                         "AVELIN_UI_PROBE_TIMER elapsed_us={}",
                                         started.elapsed().as_micros()
                                     );
+                                }
+                                if platform == Platform::MacOS {
+                                    // The Mac view has no editable directory
+                                    // and may not receive another frame if hidden.
+                                    cx.quit();
+                                    return;
                                 }
                                 // Windows retains the focused text input handler
                                 // in its platform window. Render one unfocused
@@ -451,6 +508,8 @@ impl UiNotice {
 }
 
 struct InstallerView {
+    platform: Platform,
+    closing: Option<Arc<AtomicBool>>,
     options: UiOptions,
     logo: Option<Arc<RenderImage>>,
     brand: BrandPalette,
@@ -479,6 +538,7 @@ impl InstallerView {
         bridge: Option<UiBridge>,
         logo: Option<Arc<RenderImage>>,
         probe_started: Option<Instant>,
+        platform: Platform,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -509,7 +569,8 @@ impl InstallerView {
             },
         );
         let focus_handle = cx.focus_handle().tab_stop(false);
-        if options.operation == Operation::Install
+        if platform == Platform::Windows
+            && options.operation == Operation::Install
             && options.install_scope == avelin_core::InstallScope::CurrentUser
         {
             directory.update(cx, |input, cx| input.focus(window, cx));
@@ -530,9 +591,11 @@ impl InstallerView {
         let demo = bridge.is_none();
         let brand = BrandPalette::new(&options.presentation);
         let state = UiState::for_operation(!demo, options.operation);
-        let desktop = options.desktop_shortcut;
-        let start_menu = options.start_menu_shortcut;
+        let desktop = platform == Platform::Windows && options.desktop_shortcut;
+        let start_menu = platform == Platform::Windows && options.start_menu_shortcut;
         Self {
+            platform,
+            closing: None,
             options,
             logo,
             brand,
@@ -775,6 +838,12 @@ impl InstallerView {
     }
 
     fn repair_policy(&self) -> String {
+        if self.macos() {
+            return self.localized(
+                "如果应用包内容已变更，修复不会覆盖它。",
+                "Repair will not overwrite a modified app bundle.",
+            );
+        }
         if self.options.repair_overwrite {
             self.localized(
                 "已显式选择恢复原版：改过的受管文件会先备份，再恢复为此安装包的版本。用户新增文件保持不变。",
@@ -789,7 +858,8 @@ impl InstallerView {
     }
 
     fn fixed_directory(&self) -> bool {
-        self.options.operation != Operation::Install
+        self.macos()
+            || self.options.operation != Operation::Install
             || self.options.install_scope == avelin_core::InstallScope::AllUsers
     }
 
@@ -810,7 +880,8 @@ impl InstallerView {
     }
 
     fn shows_launch(&self) -> bool {
-        !self.demo()
+        !self.macos()
+            && !self.demo()
             && self.options.install_scope != avelin_core::InstallScope::AllUsers
             && !self.uninstall()
             && !self.recover()
@@ -819,7 +890,7 @@ impl InstallerView {
     }
 
     fn launch(&mut self, cx: &mut Context<Self>) {
-        if self.options.install_scope == avelin_core::InstallScope::AllUsers {
+        if self.macos() || self.options.install_scope == avelin_core::InstallScope::AllUsers {
             return;
         }
         if !self.state.request_launch() {
@@ -857,7 +928,7 @@ impl InstallerView {
                 UiNotice::UninstallActive
             } else if self.upgrade() {
                 UiNotice::UpgradeActive
-            } else if self.state.can_cancel() {
+            } else if !self.macos() && self.state.can_cancel() {
                 UiNotice::OperationActive
             } else {
                 UiNotice::OperationFinishing
@@ -871,6 +942,11 @@ impl InstallerView {
 
     fn request_close(&mut self, cx: &mut Context<Self>) {
         if self.may_close(cx) {
+            // Publish cancellation before asking AppKit to terminate. The
+            // coordinator rechecks this flag before opening a downloaded app.
+            if let Some(token) = &self.closing {
+                token.store(true, Ordering::Release);
+            }
             cx.quit();
         }
     }
@@ -990,7 +1066,7 @@ impl InstallerView {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.state.request_cancel() {
+        if self.macos() || !self.state.request_cancel() {
             return;
         }
         if let Some(bridge) = &self.bridge {
@@ -1126,6 +1202,9 @@ impl InstallerView {
     }
 
     fn description(&self) -> String {
+        if self.macos() && !self.demo() {
+            return self.macos_description();
+        }
         if self.modify() {
             return self.localized(
                 "勾选需要保留的组件。新增组件将安装，取消勾选的组件将移除；修改过的文件和用户新增文件会保留。",
@@ -1200,6 +1279,9 @@ impl InstallerView {
         }
         if self.upgrade() {
             return self.render_upgrade_confirmation(cx);
+        }
+        if self.macos() {
+            return self.render_macos_install(cx);
         }
         let editable = self.picker.can_edit(self.phase());
         let directory_editable = editable && !self.fixed_directory();
@@ -1469,34 +1551,37 @@ impl InstallerView {
                     || !self.options.migration_details.is_empty(),
                 |container| container.child(self.render_migration_confirmation(cx)),
             )
-            .child(
-                Checkbox::new("desktop")
-                    .label(self.text("option.desktop"))
-                    .checked(self.desktop)
-                    .disabled(!editable)
-                    .on_change(cx.listener(|view, checked, _, cx| {
-                        if view.phase() == UiPhase::Ready {
-                            view.desktop = *checked;
-                            view.accepted = false;
-                            view.state.clear_preflight_blocked();
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                Checkbox::new("start-menu")
-                    .label(self.text("option.start_menu"))
-                    .checked(self.start_menu)
-                    .disabled(!editable)
-                    .on_change(cx.listener(|view, checked, _, cx| {
-                        if view.phase() == UiPhase::Ready {
-                            view.start_menu = *checked;
-                            view.accepted = false;
-                            view.state.clear_preflight_blocked();
-                            cx.notify();
-                        }
-                    })),
-            )
+            .when(!self.macos(), |column| {
+                column
+                    .child(
+                        Checkbox::new("desktop")
+                            .label(self.text("option.desktop"))
+                            .checked(self.desktop)
+                            .disabled(!editable)
+                            .on_change(cx.listener(|view, checked, _, cx| {
+                                if view.phase() == UiPhase::Ready {
+                                    view.desktop = *checked;
+                                    view.accepted = false;
+                                    view.state.clear_preflight_blocked();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("start-menu")
+                            .label(self.text("option.start_menu"))
+                            .checked(self.start_menu)
+                            .disabled(!editable)
+                            .on_change(cx.listener(|view, checked, _, cx| {
+                                if view.phase() == UiPhase::Ready {
+                                    view.start_menu = *checked;
+                                    view.accepted = false;
+                                    view.state.clear_preflight_blocked();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            })
             .child(
                 Checkbox::new("consent")
                     .label(self.text(if self.demo() {
@@ -1598,7 +1683,23 @@ impl InstallerView {
                         &[("app_name", &self.options.app_name)],
                     )),
             )
+            .when(self.can_switch_maintenance(), |container| {
+                container.child(self.render_maintenance_switch(cx))
+            })
             .child(div().text_sm().child(self.text("uninstall.description")))
+            .when(self.macos(), |column| {
+                column.children(
+                    self.options
+                        .components
+                        .iter()
+                        .filter(|component| component.installed)
+                        .map(|component| {
+                            div().text_sm().whitespace_normal().child(
+                                self.localized(&component.description.0, &component.description.1),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .text_sm()
@@ -1686,7 +1787,8 @@ impl Render for InstallerView {
                         if phase == UiPhase::Ready && !view.fixed_directory() {
                             view.directory
                                 .update(cx, |input, cx| input.focus(window, cx));
-                        } else if view.state.can_cancel() || phase.is_terminal() {
+                        } else if (!view.macos() && view.state.can_cancel()) || phase.is_terminal()
+                        {
                             // Footer controls are last in the rendered tab order:
                             // Cancel while cancellable, Close after a result.
                             // Use the current frame, after removed controls have
@@ -1709,7 +1811,7 @@ impl Render for InstallerView {
             .size_full()
             .bg(background)
             .text_color(foreground)
-            .font_family("Microsoft YaHei UI")
+            .when(!self.macos(), |root| root.font_family("Microsoft YaHei UI"))
             .child(
                 div()
                     .flex()
@@ -1867,6 +1969,12 @@ impl Render for InstallerView {
                     } else {
                         self.render_status()
                     })
+                    .when(main && self.macos() && !self.demo(), |container| {
+                        container.child(div().mt_3().text_xs().text_color(muted).child(self.localized(
+                            "操作开始后无法取消。请先退出相关应用。",
+                            "Quit the affected apps before starting. You cannot cancel once the operation begins.",
+                        )))
+                    })
                     .when_some(self.status_note, |container, notice| {
                         container.child(
                             div()
@@ -1955,7 +2063,7 @@ impl Render for InstallerView {
                                         .on_click(cx.listener(|view, _, _, cx| view.start(cx))),
                                 )
                             })
-                            .when(phase.is_running() && self.options.operation == Operation::Install, |row| {
+                            .when(!self.macos() && phase.is_running() && self.options.operation == Operation::Install, |row| {
                                 row.child(
                                     Button::new("cancel")
                                         .label(self.text("action.cancel"))

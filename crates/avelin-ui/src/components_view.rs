@@ -94,14 +94,26 @@ impl InstallerView {
         cx.notify();
     }
 
-    pub(super) fn can_switch_maintenance(&self) -> bool {
+    fn supports_modify(&self) -> bool {
         self.options.allow_modify
             && self
                 .options
                 .components
                 .iter()
                 .any(|component| !component.required)
-            && (self.repair() || self.modify())
+    }
+
+    fn supports_mode(&self, operation: Operation) -> bool {
+        match operation {
+            Operation::Repair => self.macos() || self.supports_modify(),
+            Operation::Modify => self.supports_modify(),
+            Operation::Uninstall => self.macos(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn can_switch_maintenance(&self) -> bool {
+        self.supports_mode(self.options.operation)
     }
 
     pub(super) fn switch_maintenance(
@@ -111,7 +123,7 @@ impl InstallerView {
         cx: &mut Context<Self>,
     ) {
         if !self.can_switch_maintenance()
-            || !matches!(operation, Operation::Repair | Operation::Modify)
+            || !self.supports_mode(operation)
             || operation == self.options.operation
             || !self.state.set_operation(operation)
         {
@@ -197,13 +209,15 @@ impl InstallerView {
                             .on_change(cx.listener(move |view, checked, _, cx| view.set_component(&id, *checked, cx)))
                     })),
             )
-            .child(div().text_xs().text_color(muted).whitespace_normal().child(format!(
+            .child(div().text_xs().text_color(muted).whitespace_normal().child(if self.macos() {
+                self.component_size_summary()
+            } else { format!(
                 "{}；{} {}。{}",
                 self.component_size_summary(),
                 self.localized("另保留维护文件", "Additional maintenance files"),
                 size_text(self.options.maintenance_bytes),
                 self.localized("安装包仍包含全部组件；执行前会另行检查临时空间。", "The installer contains all components. Temporary space is checked before execution."),
-            )))
+            ) }))
             .into_any_element()
     }
 
@@ -220,14 +234,26 @@ impl InstallerView {
                         view.switch_maintenance(Operation::Repair, window, cx)
                     })),
             )
-            .child(
-                Button::new("maintenance-modify")
-                    .label(self.localized("更改组件", "Change components"))
-                    .disabled(self.modify() || !self.state.ready_for_action())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.switch_maintenance(Operation::Modify, window, cx)
-                    })),
-            )
+            .when(self.supports_modify(), |row| {
+                row.child(
+                    Button::new("maintenance-modify")
+                        .label(self.localized("更改组件", "Change components"))
+                        .disabled(self.modify() || !self.state.ready_for_action())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.switch_maintenance(Operation::Modify, window, cx)
+                        })),
+                )
+            })
+            .when(self.macos(), |row| {
+                row.child(
+                    Button::new("maintenance-uninstall")
+                        .label(self.text("action.uninstall"))
+                        .disabled(self.uninstall() || !self.state.ready_for_action())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.switch_maintenance(Operation::Uninstall, window, cx)
+                        })),
+                )
+            })
             .into_any_element()
     }
 

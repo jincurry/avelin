@@ -46,6 +46,19 @@ impl From<Operation> for avelin_core::Operation {
         }
     }
 }
+/// Time spent doing work in the coordinator. Neither GUI think time nor
+/// process loading before entry is part of these measurements.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct StartupTimings {
+    package_open: u64,
+    backend_extract_verify: u64,
+    discovery: u64,
+    preflight: u64,
+    inventory: u64,
+    prepare: u64,
+    spawn: u64,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     version,
@@ -70,6 +83,8 @@ pub struct Args {
     pub components: Option<String>,
     #[arg(skip)]
     component_context: Option<crate::component_selection::ComponentContext>,
+    #[arg(skip)]
+    startup: StartupTimings,
     /// Original interrupted task session; checked against this package and current user.
     #[arg(long)]
     pub recovery_session: Option<PathBuf>,
@@ -504,7 +519,7 @@ fn default_target(manifest: &Manifest) -> Result<PathBuf> {
 /// Keep the same verified input pinned from scope selection through extraction.
 struct PackageInput {
     _pin: PinnedFile,
-    reader: Option<std::io::Take<File>>,
+    reader: Option<(std::io::Take<File>, String)>,
     manifest: Manifest,
 }
 
@@ -525,26 +540,25 @@ impl PackageInput {
             });
         }
         let input = PinnedFile::open(&std::env::current_exe()?)?;
-        let (reader, manifest) =
-            avelin_core::open_embedded(input.path())?.context("no embedded package")?;
+        let (reader, manifest, hash) =
+            avelin_core::open_embedded_hashed(input.path())?.context("no embedded package")?;
         Ok(Self {
             _pin: input,
-            reader: Some(reader),
+            reader: Some((reader, hash)),
             manifest,
         })
     }
 
     fn environment(self, args: &Args) -> Result<(Arc<PinnedFile>, Manifest)> {
-        let backend = if let Some(mut reader) = self.reader {
+        let backend = if let Some((mut reader, hash)) = self.reader {
             let folder = session_root(args, self.manifest.install_scope)?;
-            let backend = execution_files::copy_reader(&folder, "backend.exe", &mut reader)?;
-            ensure!(reader.limit() == 0, "truncated embedded worker");
-            backend
+            execution_files::extract_backend(&folder, &mut reader, &hash, &self.manifest)?
         } else {
             let path = args.backend.as_deref().context("missing worker path")?;
-            PinnedFile::open(&std::path::absolute(path)?)?
+            let backend = PinnedFile::open(&std::path::absolute(path)?)?;
+            resources::validate_backend_with_sha256(&backend, &self.manifest)?;
+            backend
         };
-        resources::validate_backend(&backend, &self.manifest)?;
         Ok((Arc::new(backend), self.manifest))
     }
 }
@@ -605,6 +619,7 @@ pub fn entry(mut args: Args) -> Result<i32> {
         drop(input);
         return launch_installed_maintenance(&args);
     }
+    let opening = Instant::now();
     let package = if !args.ui_demo {
         // Inspect package scope before extracting a worker or touching machine state.
         let package = PackageInput::open(&args)?;
@@ -621,6 +636,7 @@ pub fn entry(mut args: Args) -> Result<i32> {
     } else {
         None
     };
+    args.startup.package_open = opening.elapsed().as_millis() as u64;
     if args.operation == Operation::Uninstall {
         if let Some(root) = &args.install_dir {
             crate::upgrade::ensure_no_pending(root)?;
@@ -701,7 +717,10 @@ pub fn entry(mut args: Args) -> Result<i32> {
         #[cfg(not(feature = "gui"))]
         anyhow::bail!("rebuild with --features gui to run the GPUI experiment");
     }
+    let extracting = Instant::now();
     let (backend, manifest) = package.context("package required")?.environment(&args)?;
+    args.startup.backend_extract_verify = extracting.elapsed().as_millis() as u64;
+    let discovery = Instant::now();
     // Discovery selects a confirmation page; it never applies recovery or repair.
     if args.operation != Operation::Uninstall {
         // An interrupted registration write can leave incomplete values. Find
@@ -898,6 +917,7 @@ pub fn entry(mut args: Args) -> Result<i32> {
         avelin_core::scope::validate_target(manifest.install_scope, &selection_target)?;
         args.install_dir = Some(selection_target);
     }
+    args.startup.discovery = discovery.elapsed().as_millis() as u64;
     if requests_gui(&args) {
         #[cfg(feature = "gui")]
         {
@@ -908,6 +928,7 @@ pub fn entry(mut args: Args) -> Result<i32> {
             "this runtime was built without GUI; use the documented CLI flags or build --features gui"
         );
     }
+    let preflight = Instant::now();
     let (backend, usage) = crate::preflight::inspect_with_backend(&args, &manifest, backend)?;
     if let Some(report) = crate::preflight::prerequisites(&args, &manifest)? {
         return crate::preflight::save_prerequisites(&args, &report);
@@ -915,6 +936,7 @@ pub fn entry(mut args: Args) -> Result<i32> {
     if !usage.is_clear() {
         return crate::preflight::save_blocked(&args, &usage, args.english);
     }
+    args.startup.preflight = preflight.elapsed().as_millis() as u64;
     run(args, backend, manifest, None)
 }
 
@@ -1131,6 +1153,8 @@ fn run(
     manifest: Manifest,
     hooks: Option<UiHooks>,
 ) -> Result<i32> {
+    let mut timing = args.startup.clone();
+    let preparing = Instant::now();
     let target = args
         .install_dir
         .clone()
@@ -1202,6 +1226,7 @@ fn run(
     } else {
         None
     };
+    let inventory = Instant::now();
     let previous = if matches!(args.operation, Operation::Upgrade | Operation::Modify) {
         let (desktop, start_menu) = if args.operation == Operation::Modify {
             let receipt = resources::read_receipt(&manifest, &target, &user_sid)?;
@@ -1238,6 +1263,7 @@ fn run(
     } else {
         None
     };
+    timing.inventory = inventory.elapsed().as_millis() as u64;
     let mut internal_hashes = Vec::new();
     let existing_receipt = match args.operation {
         Operation::Install => {
@@ -1629,9 +1655,10 @@ fn run(
     }
     let mut _upgrade_inputs = Vec::new();
     if let Some(previous) = &previous {
-        for item in &previous.backup {
-            resources::confirm_owned_hash(&item.path, &item.sha256)?;
-        }
+        crate::upgrade::verify_hashes(previous.backup.len(), |i| {
+            let item = &previous.backup[i];
+            (item.path.clone(), &item.sha256)
+        })?;
         let mut inventory = json!({"schema_version":1,"task_id":task,"backup":previous.backup,"preserved":previous.preserved,"registration":previous.registration});
         if !previous.reused.is_empty() || previous.reused_runtime.is_some() {
             let reused: Vec<_> = previous
@@ -1659,14 +1686,15 @@ fn run(
             ),
         ] {
             let input = PinnedFile::open(&source)?;
+            let bytes = input.read_bytes()?;
             ensure!(
-                input.sha256()? == expected,
+                hash_bytes(&bytes) == expected,
                 "upgrade input changed after preflight"
             );
             _upgrade_inputs.push(execution_files::create_file(
                 &execution_directory,
                 name,
-                &input.read_bytes()?,
+                &bytes,
             )?);
         }
     }
@@ -1699,6 +1727,7 @@ fn run(
             .is_some_and(|h| h.shutdown.load(std::sync::atomic::Ordering::Relaxed)),
         "UI closed before backend startup; no backend was started"
     );
+    timing.prepare = (preparing.elapsed().as_millis() as u64).saturating_sub(timing.inventory);
     let started = Instant::now();
     let child = command.spawn().context("start installation backend")?;
     // No fallible work may occur between spawning the backend and installing its guard.
@@ -1716,6 +1745,7 @@ fn run(
         last_progress: None,
         last_work_progress: None,
     };
+    timing.spawn = started.elapsed().as_millis() as u64;
     let execution = (|| -> Result<i32> {
         use avelin_core::session::{SessionRecord, running_process};
         let identity = SessionRecord {
@@ -2154,6 +2184,7 @@ fn run(
         "selected_components":plan.selected_components,"selection_source":plan.selection_source,"payload_file_count":plan.payload_file_count,"payload_bytes":plan.payload_bytes,
         "backend_pid":backend_guard.child.id(),"product_lock_retained":child_exit.is_none(),
         "elapsed_ms":started.elapsed().as_millis(),"observation_timeout_secs":args.observation_timeout_secs,"install_dir":target,"session_dir":session,"report_path":report_path,"diagnostic":diagnostic,"events":events,"cancellation":cancellation,"protocol_fault":backend_events.protocol_fault(),"signed":false});
+        report["startup_ms"] = json!(timing);
         if args.operation == Operation::Recover {
             // This wrapper plan does not describe the interrupted transaction's
             // selection. Recovery evidence identifies the original frozen plan.
@@ -2259,15 +2290,11 @@ fn verify_result(
         let actual_uninstaller_hash = std::thread::scope(|scope| -> Result<String> {
             let worker =
                 std::thread::Builder::new().spawn_scoped(scope, || uninstaller.sha256())?;
-            let mut scratch = vec![0; 128 * 1024];
-            for f in &receipt.files {
-                ensure!(
-                    avelin_core::hash_file_with_buffer(&target.join(&f.path), &mut scratch)?
-                        == f.sha256,
-                    "installed hash mismatch: {}",
-                    f.path
-                );
-            }
+            crate::upgrade::verify_hashes(receipt.files.len(), |i| {
+                let item = &receipt.files[i];
+                (target.join(&item.path), &item.sha256)
+            })
+            .context("installed hash mismatch")?;
             ensure!(
                 manifest.runtime_sha256.as_deref()
                     == Some(hash_file(&target.join(".avelin/avelin-app.exe"))?.as_str()),
@@ -2341,23 +2368,25 @@ fn verify_upgrade_result(
             && receipt.selected_components == expected.selected_components,
         "upgrade receipt component selection differs from the plan"
     );
-    for item in &receipt.files {
-        resources::confirm_owned_hash(&target.join(&item.path), &item.sha256)?;
-    }
-    resources::confirm_owned_hash(
-        &target.join(".avelin/avelin-app.exe"),
-        manifest
-            .runtime_sha256
-            .as_deref()
-            .context("new runtime hash missing")?,
-    )?;
-    resources::confirm_owned_hash(
-        &target.join("uninstall.exe"),
-        receipt
-            .uninstaller_sha256
-            .as_deref()
-            .context("upgrade did not finalize the uninstaller hash")?,
-    )?;
+    let runtime_hash = manifest
+        .runtime_sha256
+        .as_deref()
+        .context("new runtime hash missing")?;
+    let worker_hash = receipt
+        .uninstaller_sha256
+        .as_deref()
+        .context("upgrade did not finalize the uninstaller hash")?;
+    // Put the two large internal files on opposite ends of the scan.
+    crate::upgrade::verify_hashes(receipt.files.len() + 2, |i| {
+        if i == 0 {
+            return (target.join(".avelin/avelin-app.exe"), runtime_hash);
+        }
+        if i == receipt.files.len() + 1 {
+            return (target.join("uninstall.exe"), worker_hash);
+        }
+        let item = &receipt.files[i - 1];
+        (target.join(&item.path), &item.sha256)
+    })?;
     let installed_manifest = PinnedFile::open(&target.join(".avelin/manifest.json"))?;
     let installed: Manifest = serde_json::from_slice(&installed_manifest.read_bytes()?)?;
     ensure!(
@@ -2368,12 +2397,12 @@ fn verify_upgrade_result(
         receipt.shortcuts == resources::verified_shortcuts(&previous.shortcuts, shortcut_evidence)?,
         "upgraded shortcut ownership differs from actual creation evidence"
     );
-    for (index, item) in previous.backup.iter().enumerate() {
-        resources::confirm_owned_hash(
-            &session.join(format!("backup/old-{index}.bin")),
-            &item.sha256,
-        )?;
-    }
+    crate::upgrade::verify_hashes(previous.backup.len(), |i| {
+        (
+            session.join(format!("backup/old-{i}.bin")),
+            &previous.backup[i].sha256,
+        )
+    })?;
     crate::upgrade::verify_removed(previous, &receipt.files, target)?;
     crate::upgrade::verify_registration(
         &crate::upgrade::registration(manifest.install_scope, &manifest.app_id)?
@@ -2979,6 +3008,7 @@ fn run_gui(mut args: Args, backend: Arc<PinnedFile>, manifest: Manifest) -> Resu
                         // explicit confirmation. Silent checks never take it.
                         args.recovery_apply = true;
                     }
+                    let preflight = Instant::now();
                     match crate::preflight::prerequisites(&args, &manifest) {
                         Ok(Some(report)) => {
                             started = false;
@@ -3057,6 +3087,7 @@ fn run_gui(mut args: Args, backend: Arc<PinnedFile>, manifest: Manifest) -> Resu
                         shutdown: dispatcher_shutdown.clone(),
                         task_locations: dispatcher_locations.clone(),
                     };
+                    args.startup.preflight = preflight.elapsed().as_millis() as u64;
                     let worker_locations = dispatcher_locations.clone();
                     let english = args.english;
                     worker = Some(std::thread::spawn(move || {

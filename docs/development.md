@@ -104,6 +104,8 @@ python tests/harness/scale/benchmark-windows.py --before target/before --after t
 
 默认覆盖 1,000 条精确路径规则、10,000 个文件和一个 128 MiB 大文件加入口程序。可使用 `--cases rules small large` 选择场景，使用 `--files`、`--mib`、`--repeats` 调整规模。结果在 `target/bench-<随机标识>/results.json`。并行清单检查最多使用 8 个线程，输出保持固定顺序。组装和校验采用分块读写，内存仍会随文件条目数和清单大小增长。
 
+仅比较打包性能时可加 `--build-only --cases small large mixed`。`mixed` 生成等长的可压缩数据、伪随机数据和伪随机数据的副本，单份大小由 `--mib` 指定。使用固定的 runtime 和 worker，脚本检查两版的 Setup、后端和清单是否逐字节相同。结果中的 `stage_unique_bytes` 是进程退出后保留的额外文件大小，排除成品的硬链接。`stage_duplicate_output_bytes` 统计这些文件中与正式产物内容相同的副本。两者都不代表运行时磁盘峰值。
+
 ### 实际安装与卸载
 
 [安装基准](../tests/harness/scale/benchmark-install.ps1) 会在当前用户下运行真实安装器，请使用可信的本机产物。它用待测版 CLI 分别封装两组运行时和引擎，使用新的产品 ID、独立目录和相同的测试文件。不会创建快捷方式。成功安装后核验内容、安装收据和卸载注册，再通过正常卸载流程清理注册，并确认用户文件未被修改。
@@ -131,6 +133,10 @@ Get-Content -Raw (Join-Path $run 'results.json') | ConvertFrom-Json | Select-Obj
 ```
 
 默认样本含一个入口、16 MiB 全零数据、两份相同的 16 MiB 伪随机数据和另一份 16 MiB 伪随机数据。新版本只改变最后一份数据中间的一个字节，并更新版本号。新版 CLI 生成补丁后，脚本校验重建文件与完整 Setup 的 SHA-256 一致，再从重建文件执行升级，并检查原文件时间戳和全部应用文件摘要。分别记录生成补丁、重建和执行升级的耗时。补丁大小取决于版本间的相似度，测得的升级时间不含网络和重建。比较部署时的峰值工作集时沿用上面的进程组采样限制。
+
+默认基线从完整安装包升级。若两套工具都支持增量包，可加 `-BaselineDelta` 让两组都从补丁重建后升级。加 `-SmallFiles 128` 可额外生成 128 个跨目录的小文件，脚本核对复用数、字节数、内容和卸载结果。允许额外生成 0 至 9,995 个文件，合计最多 10,000 个应用文件。
+
+`setup_to_backend_ms` 根据两进程的创建时间计算，包含 Windows 加载 Setup 的耗时。只有采样捕获后端时才有该值。对照任务报告的 [`startup_ms`](cli.md) 可定位进程内部耗时。进程创建时间差和各阶段合计的差值不能单独证明某个外部程序影响了启动。
 
 ## Rust 引擎真实进程验收
 

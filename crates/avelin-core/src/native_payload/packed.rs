@@ -5,13 +5,15 @@
 //! Equal lengths mean raw bytes, shorter blocks contain exactly one zlib stream.
 use super::*;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
-use std::{collections::HashMap, io};
+use std::{collections::HashMap, io, sync::mpsc, thread};
 
 pub(super) const PACKED_MAGIC: &[u8; 16] = b"AVELIN-RUST-P002";
 const VERSION: u32 = 2;
 const REFERENCE: u64 = 1 << 63;
 const MIN_BYTES: u64 = 1024;
 const BLOCK: usize = 256 * 1024;
+const PARALLEL_MIN: u64 = 8 * BLOCK as u64;
+const MAX_WORKERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct PayloadStats {
@@ -24,11 +26,179 @@ pub struct PayloadStats {
     pub deduplicated_bytes: u64,
 }
 
+// A block moves between the reader, one compressor and the ordered writer.
+// Whichever path is taken, the codec sees precisely the same input and output
+// limits and starts with a clean dictionary for every P002 block.
+struct Block {
+    plain: Vec<u8>,
+    encoded: Vec<u8>,
+    len: usize,
+    stored: usize,
+}
+
+impl Block {
+    fn new() -> Self {
+        Self {
+            plain: vec![0; BLOCK],
+            encoded: vec![0; BLOCK],
+            len: 0,
+            stored: 0,
+        }
+    }
+
+    fn read(&mut self, input: &mut impl Read, left: &mut u64, digest: &mut Sha256) -> Result<()> {
+        self.len = (*left).min(BLOCK as u64) as usize;
+        input.read_exact(&mut self.plain[..self.len])?;
+        digest.update(&self.plain[..self.len]);
+        *left -= self.len as u64;
+        Ok(())
+    }
+
+    fn compress(&mut self, codec: &mut Compress) -> Result<()> {
+        codec.reset();
+        let status = codec.compress(
+            &self.plain[..self.len],
+            &mut self.encoded[..self.len],
+            FlushCompress::Finish,
+        )?;
+        let stored = codec.total_out() as usize;
+        self.stored = if status == Status::StreamEnd && stored < self.len {
+            ensure!(codec.total_in() as usize == self.len, "partial compression");
+            stored
+        } else {
+            self.len
+        };
+        Ok(())
+    }
+
+    fn emit(&self, out: &mut impl Write, stats: &mut PayloadStats) -> Result<()> {
+        let data = if self.stored < self.len {
+            stats.compressed_blocks += 1;
+            &self.encoded[..self.stored]
+        } else {
+            stats.raw_blocks += 1;
+            &self.plain[..self.len]
+        };
+        out.write_all(&(data.len() as u32).to_le_bytes())?;
+        out.write_all(data)?;
+        Ok(())
+    }
+}
+
+struct Worker {
+    send: mpsc::SyncSender<Block>,
+    done: mpsc::Receiver<Result<Block>>,
+    handle: thread::JoinHandle<()>,
+    spare: Option<Block>,
+}
+
+impl Worker {
+    fn spawn() -> io::Result<Self> {
+        let (send, jobs) = mpsc::sync_channel::<Block>(1);
+        let (results, done) = mpsc::sync_channel(1);
+        let handle = thread::Builder::new()
+            .name("avelin-zlib".into())
+            .spawn(move || {
+                let mut codec = Compress::new(Compression::fast(), true);
+                for mut block in jobs {
+                    let result = block.compress(&mut codec).map(|()| block);
+                    if results.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            send,
+            done,
+            handle,
+            spare: Some(Block::new()),
+        })
+    }
+
+    fn finish(&mut self, out: &mut impl Write, stats: &mut PayloadStats) -> Result<Block> {
+        let block = self.done.recv().context("compression worker stopped")??;
+        block.emit(out, stats)?;
+        Ok(block)
+    }
+}
+
+// Only one block per worker can be in flight. The main thread alone reads,
+// hashes, emits and accounts for bytes. Its round-robin order is independent
+// of which compression finishes first.
+struct Pool(Vec<Worker>);
+
+impl Pool {
+    fn new(count: usize) -> Self {
+        let mut workers = Vec::new();
+        for _ in 0..count.min(MAX_WORKERS) {
+            // Thread creation is optional. Keep any workers already started
+            // or use the serial path for the rest of this package.
+            let Ok(worker) = Worker::spawn() else { break };
+            workers.push(worker);
+        }
+        Self(workers)
+    }
+
+    fn automatic() -> Self {
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        Self::new(cores - 1)
+    }
+
+    fn encode(
+        &mut self,
+        input: &mut impl Read,
+        left: &mut u64,
+        digest: &mut Sha256,
+        next: &mut Block,
+        out: &mut impl Write,
+        stats: &mut PayloadStats,
+    ) -> Result<()> {
+        let count = self.0.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let mut sent = 0usize;
+        while *left != 0 {
+            // Overlap I/O and hashing with the previous compression, even
+            // when only one background worker was available.
+            next.read(input, left, digest)?;
+            let worker = &mut self.0[sent % count];
+            let spare = match worker.spare.take() {
+                Some(block) => block,
+                None => worker.finish(out, stats)?,
+            };
+            let block = std::mem::replace(next, spare);
+            worker
+                .send
+                .send(block)
+                .map_err(|_| anyhow::anyhow!("compression worker stopped"))?;
+            sent += 1;
+        }
+        for i in sent.saturating_sub(count)..sent {
+            let worker = &mut self.0[i % count];
+            worker.spare = Some(worker.finish(out, stats)?);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // Disconnect both channels before joining, including on read/write
+        // errors with blocks still in flight. No worker outlives the encoder.
+        for worker in self.0.drain(..) {
+            drop(worker.send);
+            drop(worker.done);
+            let _ = worker.handle.join();
+        }
+    }
+}
+
 pub(super) struct Encoder {
     seen: HashMap<(u64, [u8; 32]), u64>,
     compressor: Compress,
-    encoded: Vec<u8>,
-    input: Vec<u8>,
+    serial: Block,
+    pool: Option<Pool>,
     pub stats: PayloadStats,
 }
 
@@ -37,8 +207,8 @@ impl Encoder {
         Self {
             seen: HashMap::new(),
             compressor: Compress::new(Compression::fast(), true),
-            encoded: vec![0; BLOCK],
-            input: vec![0; BLOCK],
+            serial: Block::new(),
+            pool: None,
             stats: PayloadStats {
                 version: if packed { VERSION } else { 1 },
                 ..Default::default()
@@ -54,14 +224,24 @@ impl Encoder {
         size: u64,
         hash: &str,
     ) -> Result<()> {
-        reject_reparse(path)?;
-        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let meta = file.metadata()?;
+        let (file, actual) = SourceReader::default().open(path)?;
         ensure!(
-            meta.is_file() && meta.len() == size,
+            actual == size,
             "invalid or changed payload input: {}",
             path.display()
         );
+        self.encode_entry(out, index, path, size, hash, file)
+    }
+
+    pub(super) fn encode_entry(
+        &mut self,
+        out: &mut impl Write,
+        index: usize,
+        path: &Path,
+        size: u64,
+        hash: &str,
+        mut file: impl Read,
+    ) -> Result<()> {
         let packed = self.stats.version == VERSION;
         let mut expected = [0; 32];
         hex::decode_to_slice(hash, &mut expected)?;
@@ -83,37 +263,29 @@ impl Encoder {
         // complete source even when no data needs to be emitted for it.
         let mut digest = Sha256::new();
         let mut left = size;
+        if packed && !reference && size >= PARALLEL_MIN {
+            let mut pool = self.pool.take().unwrap_or_else(Pool::automatic);
+            pool.encode(
+                &mut file,
+                &mut left,
+                &mut digest,
+                &mut self.serial,
+                out,
+                &mut self.stats,
+            )?;
+            self.pool = Some(pool);
+        }
         while left != 0 {
-            let n = left.min(BLOCK as u64) as usize;
-            let plain = &mut self.input[..n];
-            file.read_exact(plain)?;
-            digest.update(&*plain);
-            left -= n as u64;
+            self.serial.read(&mut file, &mut left, &mut digest)?;
             if reference {
                 continue;
             }
             if !packed || size < MIN_BYTES {
-                out.write_all(plain)?;
+                out.write_all(&self.serial.plain[..self.serial.len])?;
                 continue;
             }
-            self.compressor.reset();
-            let status =
-                self.compressor
-                    .compress(plain, &mut self.encoded[..n], FlushCompress::Finish)?;
-            let len = self.compressor.total_out() as usize;
-            let data = if status == Status::StreamEnd && len < n {
-                ensure!(
-                    self.compressor.total_in() as usize == n,
-                    "partial compression"
-                );
-                self.stats.compressed_blocks += 1;
-                &self.encoded[..len]
-            } else {
-                self.stats.raw_blocks += 1;
-                &*plain
-            };
-            out.write_all(&(data.len() as u32).to_le_bytes())?;
-            out.write_all(data)?;
+            self.serial.compress(&mut self.compressor)?;
+            self.serial.emit(out, &mut self.stats)?;
         }
         ensure!(
             file.read(&mut [0])? == 0 && digest.finalize()[..] == expected,

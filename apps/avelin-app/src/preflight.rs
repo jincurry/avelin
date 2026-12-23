@@ -162,7 +162,13 @@ fn inspect(args: &Args, manifest: &Manifest) -> Result<UsageReport> {
             }
         }
     }
+    // Upgrade paths commonly occur in both the selected and installed lists.
+    // Only skip identical spellings; retain distinct names for Windows checks.
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
     for path in &paths {
+        if !seen.insert(path.as_os_str()) {
+            continue;
+        }
         avelin_core::reject_reparse(path)?;
     }
     let current = avelin_core::session::running_process(std::process::id())?

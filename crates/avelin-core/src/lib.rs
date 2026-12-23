@@ -488,14 +488,33 @@ pub fn assemble(runtime: &Path, backend: &Path, manifest: &Manifest, output: &Pa
         input.read(&mut [0])? == 0,
         "backend length changed while assembling"
     );
-    out.write_all(&metadata)?;
-    let digest = digest.chain_update(&metadata).finalize();
+    finish_layer(&mut out, start, backend_length, &metadata, digest)?;
+    out.sync_all()?;
+    Ok(())
+}
+
+fn finish_layer(
+    out: &mut impl Write,
+    start: u64,
+    backend_length: u64,
+    metadata: &[u8],
+    digest: Sha256,
+) -> Result<()> {
+    ensure!(
+        backend_length > 0
+            && metadata.len() <= 32 * 1024 * 1024
+            && backend_length
+                .checked_add(metadata.len() as u64)
+                .is_some_and(|n| n <= 1024 * 1024 * 1024),
+        "package exceeds the M0 reader bounds"
+    );
+    out.write_all(metadata)?;
+    let digest = digest.chain_update(metadata).finalize();
     out.write_all(&start.to_le_bytes())?;
     out.write_all(&backend_length.to_le_bytes())?;
     out.write_all(&(metadata.len() as u64).to_le_bytes())?;
     out.write_all(&digest)?;
     out.write_all(MAGIC)?;
-    out.sync_all()?;
     Ok(())
 }
 
@@ -530,7 +549,11 @@ struct Overlay {
 }
 
 fn overlay(path: &Path) -> Result<Option<Overlay>> {
-    let mut file = File::open(path)?;
+    overlay_file(File::open(path)?)
+}
+
+fn overlay_file(mut file: File) -> Result<Option<Overlay>> {
+    file.rewind()?;
     let size = file.metadata()?.len();
     if size < TRAILER_SIZE {
         return Ok(None);
@@ -640,19 +663,58 @@ impl Overlay {
         consume: impl FnOnce(&mut dyn Read, u64) -> Result<T>,
     ) -> Result<(T, Manifest)> {
         self.file.seek(SeekFrom::Start(self.start))?;
-        let mut backend = DigestReader::new((&mut self.file).take(self.backend_len));
-        let result = consume(&mut backend, self.backend_len)?;
+        let (value, manifest, _) = Self::verify_region(
+            &mut self.file,
+            self.backend_len,
+            self.metadata_len,
+            self.expected,
+            consume,
+        )?;
+        Ok((value, manifest))
+    }
+
+    fn verify_region<T>(
+        input: &mut impl Read,
+        backend_len: u64,
+        metadata_len: usize,
+        expected: [u8; 32],
+        consume: impl FnOnce(&mut dyn Read, u64) -> Result<T>,
+    ) -> Result<(T, Manifest, Sha256)> {
+        let mut backend = DigestReader::new((&mut *input).take(backend_len));
+        let result = consume(&mut backend, backend_len)?;
         ensure!(backend.inner.limit() == 0, "truncated package backend");
         let digest = backend.digest;
-        let mut metadata = vec![0; self.metadata_len];
-        self.file.read_exact(&mut metadata)?;
+        let mut metadata = vec![0; metadata_len];
+        input.read_exact(&mut metadata)?;
         ensure!(
-            digest.chain_update(&metadata).finalize()[..] == self.expected,
+            digest.clone().chain_update(&metadata).finalize()[..] == expected,
             "package integrity mismatch"
         );
         let manifest: Manifest = serde_json::from_slice(&metadata)?;
         manifest.validate()?;
-        Ok((result, manifest))
+        Ok((result, manifest, digest))
+    }
+
+    // Include stub, metadata, trailer, certificate alignment and certificate in
+    // the file hash. The nested reader verifies the overlay on the same pass.
+    fn verify_whole(
+        mut self,
+        consume: impl FnOnce(&mut dyn Read, u64) -> Result<()>,
+    ) -> Result<(Manifest, String)> {
+        self.file.rewind()?;
+        let mut whole = DigestReader::new(self.file);
+        let mut prefix = (&mut whole).take(self.start);
+        discard_backend(&mut prefix, self.start)?;
+        ensure!(prefix.limit() == 0, "truncated executable prefix");
+        let (_, manifest, _) = Self::verify_region(
+            &mut whole,
+            self.backend_len,
+            self.metadata_len,
+            self.expected,
+            consume,
+        )?;
+        discard_backend(&mut whole, 0)?;
+        Ok((manifest, hex::encode(whole.digest.finalize())))
     }
 }
 
@@ -688,21 +750,54 @@ pub fn embedded_manifest(path: &Path) -> Result<Option<Manifest>> {
 /// The caller must keep the package pinned against writes for the lifetime of this reader.
 /// Both passes use the same handle, bounded to the verified backend region.
 pub fn open_embedded(path: &Path) -> Result<Option<(std::io::Take<File>, Manifest)>> {
+    Ok(open_embedded_hashed(path)?.map(|(reader, manifest, _)| (reader, manifest)))
+}
+
+/// Hash of the original backend bytes, before metadata. Keep the source pinned
+/// and verify this digest against the extracted file after reopening it.
+pub fn open_embedded_hashed(
+    path: &Path,
+) -> Result<Option<(std::io::Take<File>, Manifest, String)>> {
     let Some(mut package) = overlay(path)? else {
         return Ok(None);
     };
-    let (_, manifest) = package.verify(discard_backend)?;
     package.file.seek(SeekFrom::Start(package.start))?;
-    Ok(Some((package.file.take(package.backend_len), manifest)))
+    let (_, manifest, digest) = Overlay::verify_region(
+        &mut package.file,
+        package.backend_len,
+        package.metadata_len,
+        package.expected,
+        discard_backend,
+    )?;
+    package.file.seek(SeekFrom::Start(package.start))?;
+    Ok(Some((
+        package.file.take(package.backend_len),
+        manifest,
+        hex::encode(digest.finalize()),
+    )))
 }
 
 pub fn verify_setup(path: &Path, expected: &Manifest, backend_hash: &str) -> Result<()> {
-    let (hash, manifest) = overlay(path)?
-        .context("native setup has no embedded backend")?
-        .verify(|mut reader, _| hash_reader(&mut reader, &mut [0; 64 * 1024]))?;
+    let (_, manifest, hash) =
+        open_embedded_hashed(path)?.context("native setup has no embedded backend")?;
     ensure!(hash == backend_hash, "setup backend changed");
     ensure!(&manifest == expected, "setup manifest changed");
     Ok(())
+}
+
+/// Verify the complete payload and compute the raw executable digest in one pass.
+/// Callers using this digest later must keep the file and its ancestors pinned.
+pub fn verify_native_backend_with_sha256(path: &Path, expected: &Manifest) -> Result<String> {
+    let (manifest, hash) = overlay(path)?
+        .context("native backend has no embedded payload")?
+        .verify_whole(|reader, length| {
+            native_payload::verify_stream(reader, length, expected).map(drop)
+        })?;
+    ensure!(
+        &manifest == expected,
+        "Rust worker manifest differs from the requested task"
+    );
+    Ok(hash)
 }
 
 pub fn verify_native_backend(path: &Path, expected: &Manifest) -> Result<()> {
@@ -836,6 +931,17 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         let expected = manifest(&["entry.exe"]);
         assert_eq!(embedded_manifest(&path).unwrap().unwrap(), expected);
+        let (whole_manifest, digest) = overlay(&path)
+            .unwrap()
+            .unwrap()
+            .verify_whole(discard_backend)
+            .unwrap();
+        assert_eq!(whole_manifest, expected);
+        assert_eq!(digest, hash_bytes(&bytes));
+        assert_eq!(
+            open_embedded_hashed(&path).unwrap().unwrap().2,
+            hash_bytes(&payload)
+        );
         verify_setup(&path, &expected, &hash_bytes(&payload)).unwrap();
         assert!(verify_setup(&path, &expected, &hash_bytes(&[])).is_err());
         let (mut reader, actual) = open_embedded(&path).unwrap().unwrap();
@@ -850,6 +956,13 @@ mod tests {
             fs::write(&path, &bytes).unwrap();
             assert!(embedded_manifest(&path).is_err());
             assert!(open_embedded(&path).is_err());
+            assert!(
+                overlay(&path)
+                    .unwrap()
+                    .unwrap()
+                    .verify_whole(discard_backend)
+                    .is_err()
+            );
             bytes[offset] ^= 1;
         }
         assert!(hash_reader(&mut &payload[..], &mut []).is_err());

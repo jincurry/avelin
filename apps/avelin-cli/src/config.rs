@@ -7,6 +7,7 @@ use avelin_core::{
 use serde::Deserialize;
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -200,19 +201,19 @@ fn inventory(base: &Path, at: &Path, files: &mut Vec<FileResource>) -> Result<()
 
 fn hash_batch(base: &Path, files: &mut [FileResource]) -> Result<()> {
     let mut buffer = vec![0; 128 * 1024];
+    let mut reader = avelin_core::native_payload::SourceReader::default();
     for item in files {
         let mut path = base.to_path_buf();
         path.extend(item.path.split('\\'));
-        reject_reparse(&path)?;
-        let mut file = fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
-        let metadata = file.metadata()?;
+        let (mut file, size) = reader.open(&path)?;
+        item.size = size;
+        let mut input = (&mut file).take(size);
+        item.sha256 = hash_reader(&mut input, &mut buffer)?;
         ensure!(
-            metadata.is_file(),
-            "unsupported payload entry: {}",
+            input.limit() == 0 && file.read(&mut [0])? == 0,
+            "payload size changed while scanning: {}",
             path.display()
         );
-        item.size = metadata.len();
-        item.sha256 = hash_reader(&mut file, &mut buffer)?;
     }
     Ok(())
 }

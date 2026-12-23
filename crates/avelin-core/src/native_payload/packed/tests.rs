@@ -302,3 +302,215 @@ fn writer_rechecks_duplicate_path_even_if_no_bytes_would_be_emitted() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn parallel_blocks_match_serial_bytes_stats_and_order_across_entries() -> Result<()> {
+    let runtime = vec![0x5a; PARALLEL_MIN as usize];
+    let mut app = vec![0; 9 * BLOCK + 7];
+    let mut seed = 907u64;
+    for (i, chunk) in app.chunks_mut(BLOCK).enumerate() {
+        if i % 3 == 0 {
+            for b in chunk {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *b = seed as u8;
+            }
+        } else {
+            chunk.fill(17 + i as u8);
+        }
+    }
+    let fixture = Fixture::new(
+        &runtime,
+        &[
+            ("optional", &app),
+            ("app.exe", &app),
+            ("short", &[78; 1200]),
+        ],
+    )?;
+    let write = |count: usize| -> Result<_> {
+        let mut encoder = Encoder::new(true);
+        encoder.pool = Some(Pool::new(count));
+        let ids = |enc: &Encoder| {
+            enc.pool
+                .as_ref()
+                .unwrap()
+                .0
+                .iter()
+                .map(|worker| worker.handle.thread().id())
+                .collect::<Vec<_>>()
+        };
+        let workers = ids(&encoder);
+        assert_eq!(workers.len(), count.min(MAX_WORKERS));
+        let mut output = Vec::new();
+        encoder.write(
+            &mut output,
+            0,
+            &fixture.path.join("runtime"),
+            runtime.len() as u64,
+            fixture.manifest.runtime_sha256.as_deref().unwrap(),
+        )?;
+        for (i, f) in fixture.manifest.files.iter().enumerate() {
+            encoder.write(
+                &mut output,
+                i + 1,
+                &fixture.path.join(&f.path),
+                f.size,
+                &f.sha256,
+            )?;
+            assert_eq!(ids(&encoder), workers);
+        }
+        assert!(encoder.stats.compressed_blocks > 0 && encoder.stats.raw_blocks > 0);
+        assert_eq!(encoder.stats.deduplicated_files, 1);
+        assert_eq!(encoder.stats.deduplicated_bytes, app.len() as u64);
+        Ok((output, serde_json::to_value(encoder.stats)?))
+    };
+    let serial = write(0)?;
+    for count in [1, 3, MAX_WORKERS + 1] {
+        assert_eq!(write(count)?, serial, "workers {count}");
+    }
+    let stats = fixture.write()?;
+    let bytes = fixture.bytes()?;
+    assert_eq!(&bytes[HEADER_SIZE as usize..], serial.0);
+    verify_stream(bytes.as_slice(), stats.stored_bytes, &fixture.manifest)?;
+    Ok(())
+}
+
+#[test]
+fn partial_output_and_changed_large_inputs_fail_without_leaving_pending_work() -> Result<()> {
+    let app = vec![0x51; PARALLEL_MIN as usize + 1];
+    let fixture = Fixture::new(b"run", &[("optional", &app), ("app.exe", &app)])?;
+    let f = &fixture.manifest.files[0];
+    let path = fixture.path.join(&f.path);
+    let mut encoder = Encoder::new(true);
+    encoder.pool = Some(Pool::new(3));
+    let mut destination = [0; 16];
+    let error = encoder
+        .write(&mut destination.as_mut_slice(), 1, &path, f.size, &f.sha256)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::WriteZero
+    );
+    assert!(encoder.pool.is_none());
+    for changed in ["optional", "app.exe"] {
+        let path = fixture.path.join(changed);
+        fs::write(&path, vec![0; app.len()])?;
+        let mut encoder = Encoder::new(true);
+        encoder.pool = Some(Pool::new(2));
+        let error = fixture
+            .manifest
+            .files
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, file)| {
+                encoder.write(
+                    &mut io::sink(),
+                    i + 1,
+                    &fixture.path.join(&file.path),
+                    file.size,
+                    &file.sha256,
+                )
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("native input changed"));
+        fs::write(path, &app)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn small_file_prefetch_preserves_order_references_and_failures() -> Result<()> {
+    use crate::native_payload::inputs::write_with_readers;
+    let mut names: Vec<_> = (0..193).map(|i| format!("file-{i:03}.bin")).collect();
+    names[1] = "app.exe".into();
+    let inputs: Vec<_> = (0..names.len())
+        .map(|i| {
+            vec![
+                (i % 19) as u8;
+                match i % 23 {
+                    0 => 16 * 1024 + 1,
+                    1 => 0,
+                    2 => 16 * 1024,
+                    _ => 1024,
+                }
+            ]
+        })
+        .collect();
+    let entries: Vec<_> = names
+        .iter()
+        .zip(&inputs)
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let fixture = Fixture::new(b"runtime", &entries)?;
+    let files = &fixture.manifest.files;
+    for packed in [true, false] {
+        let encode = |workers| -> Result<_> {
+            let mut encoder = Encoder::new(packed);
+            let mut output = vec![];
+            write_with_readers(&mut encoder, &mut output, &fixture.path, files, workers)?;
+            Ok((output, encoder.stats))
+        };
+        let serial = encode(1)?;
+        let parallel = encode(4)?;
+        assert_eq!(serial.0, parallel.0);
+        assert_eq!(
+            serde_json::to_value(serial.1)?,
+            serde_json::to_value(parallel.1)?
+        );
+        assert_eq!(parallel.1.deduplicated_files > 0, packed);
+        assert!(
+            write_with_readers(
+                &mut Encoder::new(packed),
+                &mut [0u8; 8].as_mut_slice(),
+                &fixture.path,
+                files,
+                4
+            )
+            .is_err()
+        );
+    }
+    // Report the earliest invalid entry even when another reader fails first.
+    fs::write(fixture.path.join(&names[3]), [0; 1024])?;
+    fs::write(fixture.path.join(&names[65]), [1])?;
+    let error = write_with_readers(
+        &mut Encoder::new(true),
+        &mut vec![],
+        &fixture.path,
+        files,
+        4,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains(&names[3]), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn small_entries_and_legacy_payloads_do_not_start_compression_workers() -> Result<()> {
+    let runtime = vec![55; PARALLEL_MIN as usize];
+    let fixture = Fixture::new(&runtime, &[("optional", b"x"), ("app.exe", &[0; 8192])])?;
+    let mut packed = Encoder::new(true);
+    for (i, file) in fixture.manifest.files.iter().enumerate() {
+        packed.write(
+            &mut io::sink(),
+            i + 1,
+            &fixture.path.join(&file.path),
+            file.size,
+            &file.sha256,
+        )?;
+    }
+    assert!(packed.pool.is_none());
+    assert_eq!(packed.stats.compressed_blocks, 1);
+    let mut legacy = Encoder::new(false);
+    let mut bytes = vec![];
+    legacy.write(
+        &mut bytes,
+        0,
+        &fixture.path.join("runtime"),
+        runtime.len() as u64,
+        fixture.manifest.runtime_sha256.as_deref().unwrap(),
+    )?;
+    assert!(legacy.pool.is_none());
+    assert_eq!(bytes, runtime);
+    Ok(())
+}

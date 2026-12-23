@@ -1,9 +1,15 @@
 //! Native worker payloads, little-endian. P001 is the original literal
 //! format. P002 adds independently bounded zlib blocks and content references.
 //! Only the validated manifest contains paths. Neither format permits a tail.
+mod builder;
+mod inputs;
 mod packed;
 use crate::{Manifest, hash_bytes, reject_reparse};
 use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+pub use builder::PendingOutput;
+pub use builder::{BuildHashes, assemble_pair};
+pub use inputs::SourceReader;
 pub use packed::PayloadStats;
 use sha2::{Digest, Sha256};
 use std::{
@@ -320,42 +326,66 @@ pub fn write_with_format(
     output: &Path,
     packed: bool,
 ) -> Result<PayloadStats> {
-    manifest.validate()?;
-    reject_reparse(source)?;
-    reject_reparse(runtime)?;
     reject_reparse(output)?;
-    ensure!(source.is_dir(), "native payload source is not a directory");
-    let runtime_hash = manifest
-        .runtime_sha256
-        .as_deref()
-        .context("native payload requires a runtime SHA-256")?;
-    let runtime_length = std::fs::metadata(runtime)?.len();
-    ensure!(runtime_length > 0, "empty native runtime");
-    check_logical_size(runtime_length, manifest)?;
-    let output_file = OpenOptions::new()
+    let runtime_length = validate_source(source, runtime, manifest)?;
+    let mut output_file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(output)
         .with_context(|| format!("create new native payload {}", output.display()))?;
-    let mut out = BufWriter::with_capacity(128 * 1024, output_file);
+    let mut stats = encode(
+        source,
+        runtime,
+        runtime_length,
+        manifest,
+        &mut output_file,
+        packed,
+    )?;
+    output_file.sync_all()?;
+    stats.stored_bytes = output_file.metadata()?.len();
+    ensure!(
+        stats.stored_bytes <= MAX_SIZE,
+        "native payload exceeds 1 GiB"
+    );
+    Ok(stats)
+}
+
+fn validate_source(source: &Path, runtime: &Path, manifest: &Manifest) -> Result<u64> {
+    manifest.validate()?;
+    reject_reparse(source)?;
+    reject_reparse(runtime)?;
+    ensure!(source.is_dir(), "native payload source is not a directory");
+    ensure!(
+        manifest.runtime_sha256.is_some(),
+        "native payload requires a runtime SHA-256"
+    );
+    let runtime_length = std::fs::metadata(runtime)?.len();
+    ensure!(runtime_length > 0, "empty native runtime");
+    check_logical_size(runtime_length, manifest)?;
+    Ok(runtime_length)
+}
+
+fn encode(
+    source: &Path,
+    runtime: &Path,
+    runtime_length: u64,
+    manifest: &Manifest,
+    output: impl Write,
+    packed: bool,
+) -> Result<PayloadStats> {
+    let runtime_hash = manifest
+        .runtime_sha256
+        .as_deref()
+        .context("missing runtime hash")?;
+    let mut out = BufWriter::with_capacity(128 * 1024, output);
     let mut encoder = packed::Encoder::new(packed);
     out.write_all(if packed { packed::PACKED_MAGIC } else { MAGIC })?;
     out.write_all(&encoder.stats.version.to_le_bytes())?;
     out.write_all(&(manifest.files.len() as u32).to_le_bytes())?;
     out.write_all(&runtime_length.to_le_bytes())?;
     encoder.write(&mut out, 0, runtime, runtime_length, runtime_hash)?;
-    for (i, file) in manifest.files.iter().enumerate() {
-        let mut path = source.to_path_buf();
-        path.extend(file.path.split('\\'));
-        encoder.write(&mut out, i + 1, &path, file.size, &file.sha256)?;
-    }
+    inputs::write_entries(&mut encoder, &mut out, source, &manifest.files)?;
     out.flush()?;
-    out.get_ref().sync_all()?;
-    encoder.stats.stored_bytes = out.get_ref().metadata()?.len();
-    ensure!(
-        encoder.stats.stored_bytes <= MAX_SIZE,
-        "native payload exceeds 1 GiB"
-    );
     Ok(encoder.stats)
 }
 
@@ -547,12 +577,197 @@ mod tests {
                 "中文/empty.txt",
                 "payload.bin",
                 "worker.exe",
+                "backend.exe",
+                "setup.exe",
             ] {
                 let _ = std::fs::remove_file(self.0.join(name));
             }
             let _ = std::fs::remove_dir(self.0.join("中文"));
             let _ = std::fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn streamed_pair_matches_individual_layers_and_digests_in_both_formats() -> Result<()> {
+        // Force short writes, including in headers and hashes. A digest must
+        // only account for bytes the destination actually accepted.
+        #[derive(Default)]
+        struct Short(Vec<u8>);
+        impl Write for Short {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let n = bytes.len().min(if bytes.len() > 113 { 113 } else { 5 });
+                self.0.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for packed in [false, true] {
+            let fixture = Fixture::new();
+            let runtime = fixture.0.join("runtime.exe");
+            let worker = fixture.0.join("worker.exe");
+            let payload = fixture.0.join("payload.bin");
+            let backend = fixture.0.join("backend.exe");
+            let setup = fixture.0.join("setup.exe");
+            let worker_bytes = b"standalone worker";
+            std::fs::write(&worker, worker_bytes)?;
+            let mut expected = manifest();
+            // A compressed block, a raw tail and identical content at a second path.
+            let bytes = vec![0x51; 256 * 1024 + 3];
+            for file in &mut expected.files {
+                file.sha256 = hash_bytes(&bytes);
+                file.size = bytes.len() as u64;
+            }
+            std::fs::write(fixture.0.join("app.exe"), &bytes)?;
+            std::fs::write(fixture.0.join("中文/empty.txt"), &bytes)?;
+            let stats = write_with_format(&fixture.0, &runtime, &expected, &payload, packed)?;
+            crate::assemble(&worker, &payload, &expected, &backend)?;
+            crate::assemble(&runtime, &backend, &expected, &setup)?;
+            let mut streamed_backend = Short::default();
+            let mut streamed_setup = Short::default();
+            let hashes = assemble_pair(
+                &fixture.0,
+                &runtime,
+                &worker,
+                &hash_bytes(worker_bytes),
+                &expected,
+                packed,
+                (&mut streamed_backend, &mut streamed_setup),
+            )?;
+            assert_eq!(
+                serde_json::to_value(hashes.payload)?,
+                serde_json::to_value(stats)?
+            );
+            assert_eq!(hashes.payload.deduplicated_files, u64::from(packed));
+            assert_eq!(hashes.payload.compressed_blocks, u64::from(packed));
+            assert_eq!(hashes.payload.raw_blocks, u64::from(packed));
+            assert_eq!(streamed_backend.0, std::fs::read(&backend)?);
+            assert_eq!(streamed_setup.0, std::fs::read(&setup)?);
+            assert_eq!(hashes.backend, crate::hash_file(&backend)?);
+            assert_eq!(hashes.setup, crate::hash_file(&setup)?);
+            assert_eq!(
+                hashes.backend,
+                crate::verify_native_backend_with_sha256(&backend, &expected)?
+            );
+            crate::verify_setup(&setup, &expected, &hashes.backend)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_pair_propagates_partial_writes_and_final_flush_errors() -> Result<()> {
+        struct FailingSink {
+            bytes: usize,
+            fail_at_flush: Option<usize>,
+        }
+        impl Write for FailingSink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.bytes += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_at_flush == Some(self.bytes) {
+                    return Err(std::io::Error::other("failed to flush final footer"));
+                }
+                Ok(())
+            }
+        }
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime.exe");
+        let worker = fixture.0.join("worker.exe");
+        std::fs::write(&worker, b"worker")?;
+        let worker_hash = hash_bytes(b"worker");
+        let expected = manifest();
+        let build = |backend: &mut &mut [u8], setup: &mut &mut [u8]| {
+            assemble_pair(
+                &fixture.0,
+                &runtime,
+                &worker,
+                &worker_hash,
+                &expected,
+                true,
+                (backend, setup),
+            )
+        };
+        let mut backend = vec![0; 4096];
+        let mut setup = vec![0; 4096];
+        let mut backend_tail = backend.as_mut_slice();
+        let mut setup_tail = setup.as_mut_slice();
+        build(&mut backend_tail, &mut setup_tail)?;
+        let backend_len = 4096 - backend_tail.len();
+        let setup_len = 4096 - setup_tail.len();
+        for (a, b) in [
+            (0, setup_len),
+            (backend_len, 3),
+            (12, setup_len),
+            (backend_len, 19),
+            (backend_len - 1, setup_len),
+            (backend_len, setup_len - 1),
+        ] {
+            let result = build(&mut &mut backend[..a], &mut &mut setup[..b]);
+            let error = result.err().expect("partial output accepted");
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::WriteZero
+            );
+        }
+        for fail_backend in [true, false] {
+            let mut backend = FailingSink {
+                bytes: 0,
+                fail_at_flush: fail_backend.then_some(backend_len),
+            };
+            let mut setup = FailingSink {
+                bytes: 0,
+                fail_at_flush: (!fail_backend).then_some(setup_len),
+            };
+            let result = assemble_pair(
+                &fixture.0,
+                &runtime,
+                &worker,
+                &worker_hash,
+                &expected,
+                true,
+                (&mut backend, &mut setup),
+            );
+            assert!(
+                result.is_err(),
+                "ignored flush error, backend = {fail_backend}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_pair_checks_worker_runtime_and_payload_against_inventory() -> Result<()> {
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime.exe");
+        let worker = fixture.0.join("worker.exe");
+        let app = fixture.0.join("app.exe");
+        std::fs::write(&worker, b"worker")?;
+        for (path, changed) in [
+            (&worker, b"broken".as_slice()),
+            (&worker, b""),
+            (&runtime, b"corrupt"),
+            (&app, b"bad"),
+        ] {
+            let original = std::fs::read(path)?;
+            std::fs::write(path, changed)?;
+            assert!(
+                assemble_pair(
+                    &fixture.0,
+                    &runtime,
+                    &worker,
+                    &hash_bytes(b"worker"),
+                    &manifest(),
+                    true,
+                    (&mut std::io::sink(), &mut std::io::sink())
+                )
+                .is_err()
+            );
+            std::fs::write(path, original)?;
+        }
+        Ok(())
     }
 
     #[test]

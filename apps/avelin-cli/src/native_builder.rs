@@ -2,9 +2,14 @@
 use anyhow::{Context, Result, ensure};
 #[cfg(test)]
 use avelin_core::native_payload::NativePayload;
-use avelin_core::{Manifest, hash_file, reject_reparse};
+use avelin_core::{
+    Manifest, hash_file,
+    native_payload::{PendingOutput, assemble_pair},
+    reject_reparse,
+};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -30,11 +35,12 @@ fn verify_hash(path: &Path, expected: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-// Scan while hashing the exact staged executable. Include a small overlap so
+// Scan while hashing the input. Assembly checks the bytes it actually emits
+// against the same digest. Include a small overlap so
 // an arbitrary file read boundary cannot split a capability marker.
-fn verify_component(path: &Path, expected: &str, label: &str, packed: bool) -> Result<()> {
+fn component_hash(path: &Path, label: &str, packed: bool) -> Result<String> {
     if !packed {
-        return verify_hash(path, expected, label);
+        return hash_file(path);
     }
     struct Probe {
         tail: Vec<u8>,
@@ -64,12 +70,11 @@ fn verify_component(path: &Path, expected: &str, label: &str, packed: bool) -> R
         &mut probe,
         &mut vec![0; 128 * 1024],
     )?;
-    ensure!(digest == expected, "{label} changed while building");
     ensure!(
         probe.found,
         "{label} lacks P002 support. Use the matching developer kit or --legacy-payload for P001 readers"
     );
-    Ok(())
+    Ok(digest)
 }
 
 // Overlap independent full-file passes. Both checks must succeed before the
@@ -95,9 +100,11 @@ fn build_resolved(
     components: &crate::components::Resolved,
     packed: bool,
 ) -> Result<serde_json::Value> {
-    manifest.runtime_sha256 = Some(hash_file(&components.runtime)?);
-    manifest.validate()?;
-    let worker_hash = hash_file(&components.worker)?;
+    let (runtime_hash, worker_hash) = paired(
+        || component_hash(&components.runtime, "runtime", packed),
+        || component_hash(&components.worker, "Rust worker", packed),
+    )?;
+    manifest.runtime_sha256 = Some(runtime_hash);
     ensure!(
         fs::metadata(&components.worker)?.len() > 0,
         "empty Rust worker"
@@ -118,65 +125,67 @@ fn build_resolved(
         );
     }
     ensure!(
-        output != backend && output != metadata && backend != metadata,
+        ![&backend, &metadata]
+            .iter()
+            .any(|path| avelin_core::same_windows_name(
+                &output.to_string_lossy(),
+                &path.to_string_lossy()
+            )),
         "build output paths overlap"
     );
     let stage = parent.join(format!("avelin-build-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir(&stage)?;
-    let staged_runtime = stage.join("runtime.exe");
-    let staged_worker = stage.join("avelin-engine.exe");
-    crate::build_output::copy_new_file(&components.runtime, &staged_runtime)?;
-    crate::build_output::copy_new_file(&components.worker, &staged_worker)?;
-    let runtime_hash = manifest.runtime_sha256.as_deref().unwrap();
-    verify_component(&staged_runtime, runtime_hash, "runtime", packed)?;
-    verify_component(&staged_worker, &worker_hash, "Rust worker", packed)?;
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     let manifest_hash = avelin_core::hash_bytes(&manifest_bytes);
-    let staged_metadata = stage.join("manifest.json");
-    crate::build_output::write_new_file(&staged_metadata, &manifest_bytes)?;
-    let payload = stage.join("payload.bin");
-    let stats = avelin_core::native_payload::write_with_format(
+    let part =
+        |path: &Path| PendingOutput::create(path, &uuid::Uuid::new_v4().simple().to_string());
+    let mut staged_backend = part(&backend)?;
+    let mut staged_setup = part(&output)?;
+    let mut staged_metadata = part(&metadata)?;
+    // Keep a small, explicit diagnostic instead of independent executable copies.
+    crate::build_output::write_new_file(
+        &stage.join("build.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "backend_part": staged_backend.path(), "setup_part": staged_setup.path(), "manifest_part": staged_metadata.path(),
+            "manifest_sha256": manifest_hash, "worker_sha256": worker_hash,
+        }))?,
+    )?;
+    staged_metadata.writer().write_all(&manifest_bytes)?;
+    staged_metadata.writer().sync_all()?;
+    verify_hash(staged_metadata.path(), &manifest_hash, "staged manifest")?;
+    let hashes = assemble_pair(
         source,
-        &staged_runtime,
+        &components.runtime,
+        &components.worker,
+        &worker_hash,
         &manifest,
-        &payload,
         packed,
+        (staged_backend.writer(), staged_setup.writer()),
     )?;
-    let payload_hash = hash_file(&payload)?;
-    let staged_backend = stage.join("backend.exe");
-    avelin_core::assemble(&staged_worker, &payload, &manifest, &staged_backend)?;
-    verify_hash(&staged_worker, &worker_hash, "staged Rust worker")?;
-    verify_hash(&staged_metadata, &manifest_hash, "staged manifest")?;
-    let (backend_hash, _) = paired(
-        || {
-            verify_hash(&payload, &payload_hash, "staged native payload")?;
-            hash_file(&staged_backend)
-        },
-        || avelin_core::verify_native_backend(&staged_backend, &manifest),
-    )?;
-    let staged_setup = stage.join("Setup.exe");
-    avelin_core::assemble(&staged_runtime, &staged_backend, &manifest, &staged_setup)?;
-    verify_hash(&staged_runtime, runtime_hash, "staged runtime")?;
-    let (setup_hash, _) = paired(
-        || {
-            verify_hash(&staged_backend, &backend_hash, "staged native backend")?;
-            hash_file(&staged_setup)
-        },
-        || avelin_core::verify_setup(&staged_setup, &manifest, &backend_hash),
-    )?;
-    // Publish only validated build products, using exclusive creates even when
-    // another process creates an output after the diagnostic checks above.
-    crate::build_output::copy_new_file(&staged_backend, &backend)?;
-    crate::build_output::write_new_file(&metadata, &manifest_bytes)?;
-    crate::build_output::copy_new_file(&staged_setup, &output)?;
-    verify_hash(&metadata, &manifest_hash, "published manifest")?;
+    staged_backend.writer().sync_all()?;
+    staged_setup.writer().sync_all()?;
     paired(
-        || verify_hash(&backend, &backend_hash, "published backend"),
-        || verify_hash(&output, &setup_hash, "published setup"),
+        || {
+            let raw =
+                avelin_core::verify_native_backend_with_sha256(staged_backend.path(), &manifest)?;
+            ensure!(raw == hashes.backend, "staged worker changed");
+            Ok(())
+        },
+        || avelin_core::verify_setup(staged_setup.path(), &manifest, &hashes.backend),
+    )?;
+    // Keep the public Setup absent until the sidecars are ready. Each rename
+    // operates on the original handle, even if a competing filename appeared.
+    let _backend_lock = staged_backend.publish()?;
+    let _manifest_lock = staged_metadata.publish()?;
+    verify_hash(&metadata, &manifest_hash, "published manifest")?;
+    let _setup_lock = staged_setup.publish()?;
+    paired(
+        || verify_hash(&backend, &hashes.backend, "published backend"),
+        || verify_hash(&output, &hashes.setup, "published setup"),
     )?;
     Ok(serde_json::json!({
         "engine": "rust", "setup": output, "backend": backend, "manifest": metadata,
-        "payload": stats,
+        "payload": hashes.payload,
         "stage": stage, "signed": false, "files": manifest.files.len(),
         "runtime_path": components.runtime, "rust_worker_path": components.worker,
         "tool_version": env!("CARGO_PKG_VERSION"),
@@ -281,6 +290,17 @@ mod tests {
         let fixture = Fixture::new();
         let report = fixture.build().unwrap();
         assert_eq!(report["engine"], "rust");
+        let stage = Path::new(report["stage"].as_str().unwrap());
+        assert_eq!(fs::read_dir(stage).unwrap().count(), 1);
+        let trace: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage.join("build.json")).unwrap()).unwrap();
+        for field in ["backend_part", "setup_part", "manifest_part"] {
+            assert!(
+                !Path::new(trace[field].as_str().unwrap())
+                    .try_exists()
+                    .unwrap()
+            );
+        }
         let (backend, setup_manifest) = avelin_core::embedded(&fixture.0.join("Setup.exe"))
             .unwrap()
             .unwrap();

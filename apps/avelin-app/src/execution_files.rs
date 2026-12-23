@@ -18,7 +18,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 
 type RawHandle = *mut c_void;
@@ -176,7 +176,7 @@ fn information(file: &File) -> Result<FileInformation> {
     Ok(value)
 }
 
-fn ensure_regular_file(file: &File) -> Result<()> {
+fn ensure_regular_file(file: &File) -> Result<u64> {
     let value = information(file)?;
     ensure!(
         value.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
@@ -186,7 +186,48 @@ fn ensure_regular_file(file: &File) -> Result<()> {
         value.links == 1,
         "execution file must have exactly one hard link"
     );
-    Ok(())
+    Ok((u64::from(value.size_high) << 32) | u64::from(value.size_low))
+}
+
+fn open_regular(path: &Path, parent: &PinnedDirectory) -> Result<(File, u64)> {
+    ensure!(
+        path.parent() == Some(parent.path()),
+        "execution file has a different pinned parent"
+    );
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .with_context(|| format!("pin execution file {}", path.display()))?;
+    let size = ensure_regular_file(&file)?;
+    Ok((file, size))
+}
+
+/// Short-lived read-only scans. Keep at most one directory chain per reader.
+/// Every file is opened and checked anew, including repeated names.
+pub(crate) struct PinnedReadBatch {
+    parent: Option<PinnedDirectory>,
+    scratch: Vec<u8>,
+}
+impl PinnedReadBatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            parent: None,
+            scratch: vec![0; 64 * 1024],
+        }
+    }
+
+    pub(crate) fn digest(&mut self, path: &Path) -> Result<(String, u64)> {
+        let path = checked_path(path)?;
+        let parent = path.parent().context("execution file has no parent")?;
+        if self.parent.as_ref().is_none_or(|p| p.path() != parent) {
+            self.parent = Some(PinnedDirectory::open(parent)?);
+        }
+        let (mut file, size) = open_regular(&path, self.parent.as_ref().unwrap())?;
+        let hash = avelin_core::hash_reader(&mut file, &mut self.scratch)?;
+        Ok((hash, size))
+    }
 }
 
 fn open_directory(path: &Path) -> Result<File> {
@@ -381,6 +422,9 @@ pub fn create_private_session(base: &Path, prefix: &str) -> Result<PinnedDirecto
 pub struct PinnedFile {
     path: PathBuf,
     file: Mutex<File>,
+    // Bound to this non-write/non-delete-shared handle and its pinned parents.
+    // Reopening a path always starts with an empty cache.
+    digest: OnceLock<String>,
     _parent: PinnedDirectory,
 }
 
@@ -388,16 +432,11 @@ impl PinnedFile {
     pub fn open(path: &Path) -> Result<Self> {
         let path = checked_path(path)?;
         let parent = PinnedDirectory::open(path.parent().context("execution file has no parent")?)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
-            .with_context(|| format!("pin execution file {}", path.display()))?;
-        ensure_regular_file(&file)?;
+        let (file, _) = open_regular(&path, &parent)?;
         Ok(Self {
             path,
             file: Mutex::new(file),
+            digest: OnceLock::new(),
             _parent: parent,
         })
     }
@@ -412,6 +451,10 @@ impl PinnedFile {
             file.read_to_end(&mut bytes)?;
             Ok(bytes)
         })
+    }
+
+    pub(crate) fn checked_size(&self) -> Result<u64> {
+        self.with_reader(|file| ensure_regular_file(file))
     }
 
     fn with_reader<T>(&self, consume: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
@@ -430,7 +473,26 @@ impl PinnedFile {
     }
 
     pub fn sha256(&self) -> Result<String> {
-        self.with_reader(|file| avelin_core::hash_reader(file, &mut [0; 64 * 1024]))
+        if let Some(hash) = self.digest.get() {
+            return Ok(hash.clone());
+        }
+        let hash = self.with_reader(|file| avelin_core::hash_reader(file, &mut [0; 64 * 1024]))?;
+        self.remember(hash)
+    }
+
+    pub fn verified_worker_hash(&self, manifest: &avelin_core::Manifest) -> Result<String> {
+        // A cached file digest cannot stand in for structural/manifest validation.
+        self.remember(avelin_core::verify_native_backend_with_sha256(
+            &self.path, manifest,
+        )?)
+    }
+
+    fn remember(&self, hash: String) -> Result<String> {
+        ensure!(
+            self.digest.get_or_init(|| hash.clone()) == &hash,
+            "pinned bytes changed"
+        );
+        Ok(hash)
     }
 }
 
@@ -448,6 +510,42 @@ fn create_with(
     name: &str,
     write: impl FnOnce(&mut File) -> Result<String>,
 ) -> Result<PinnedFile> {
+    let (pinned, expected) = write_and_pin(directory, name, write)?;
+    ensure!(
+        pinned.sha256()? == expected,
+        "created execution file hash mismatch"
+    );
+    Ok(pinned)
+}
+
+// The outer Setup digest has already authenticated this bounded region. Recheck
+// the reopened copy against those exact bytes during native payload validation.
+pub fn extract_backend(
+    directory: &PinnedDirectory,
+    reader: &mut std::io::Take<File>,
+    expected: &str,
+    manifest: &avelin_core::Manifest,
+) -> Result<PinnedFile> {
+    let (pinned, ()) = write_and_pin(directory, "backend.exe", |file| {
+        std::io::copy(
+            &mut std::io::BufReader::with_capacity(128 * 1024, &mut *reader),
+            file,
+        )?;
+        ensure!(reader.limit() == 0, "truncated embedded worker");
+        Ok(())
+    })?;
+    ensure!(
+        pinned.verified_worker_hash(manifest)? == expected,
+        "extracted worker hash mismatch"
+    );
+    Ok(pinned)
+}
+
+fn write_and_pin<T>(
+    directory: &PinnedDirectory,
+    name: &str,
+    write: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<(PinnedFile, T)> {
     checked_name(name)?;
     let path = checked_path(&directory.path().join(name))?;
     let mut file = OpenOptions::new()
@@ -461,12 +559,7 @@ fn create_with(
     let expected = write(&mut file)?;
     file.sync_all()?;
     drop(file);
-    let pinned = PinnedFile::open(&path)?;
-    ensure!(
-        pinned.sha256()? == expected,
-        "created execution file hash mismatch"
-    );
-    Ok(pinned)
+    Ok((PinnedFile::open(&path)?, expected))
 }
 
 /// Copy from the already pinned source handle, never by reopening its pathname.
@@ -763,6 +856,10 @@ mod tests {
         }
         drop(file);
         fs::write(&path, b"writable after release").unwrap();
+        assert_eq!(
+            PinnedFile::open(&path).unwrap().sha256().unwrap(),
+            hash_bytes(b"writable after release")
+        );
     }
 
     #[test]
@@ -807,6 +904,28 @@ mod tests {
         assert!(fs::write(copied.path(), b"replace copy").is_err());
         assert_eq!(source.read_bytes().unwrap(), b"source content");
         assert!(create_file(&directory, "..\\escape.bin", b"x").is_err());
+    }
+
+    #[test]
+    fn batch_reuses_only_the_pinned_parent_and_rechecks_each_child() {
+        let mut fixture = Fixture::new();
+        let directory = fixture.directory("nested");
+        let file = fixture.file("nested/source.bin", b"initial");
+        let other = fixture.file("other.bin", b"other");
+        let linked = fixture.file("nested/linked.bin", b"linked");
+        let alias = directory.join("alias.bin");
+        fs::hard_link(&linked, &alias).unwrap();
+        fixture.files.push(alias.clone());
+        let mut batch = PinnedReadBatch::new();
+        assert_eq!(batch.digest(&file).unwrap(), (hash_bytes(b"initial"), 7));
+        rename_is_blocked(&directory);
+        fs::write(&file, b"updated").unwrap();
+        assert_eq!(batch.digest(&file).unwrap(), (hash_bytes(b"updated"), 7));
+        assert!(batch.digest(&directory.join("../other.bin")).is_err());
+        assert!(batch.digest(&linked).is_err());
+        assert!(batch.digest(&alias).is_err());
+        assert_eq!(batch.digest(&other).unwrap(), (hash_bytes(b"other"), 5));
+        assert_eq!(batch.parent.as_ref().unwrap().path(), fixture.root);
     }
 
     #[test]
@@ -896,6 +1015,10 @@ mod tests {
         );
         assert!(PinnedDirectory::open(&junction).is_err());
         assert!(PinnedFile::open(&junction.join("payload.bin")).is_err());
+        let mut batch = PinnedReadBatch::new();
+        assert!(batch.digest(&target.join("payload.bin")).is_ok());
+        assert!(batch.digest(&junction.join("payload.bin")).is_err());
+        assert!(batch.digest(&target.join("payload.bin")).is_ok());
         assert!(create_private_session(&junction, "unsafe").is_err());
         assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
     }

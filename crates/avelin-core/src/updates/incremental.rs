@@ -227,13 +227,12 @@ pub fn publish_delta(
     let target = std::path::absolute(target)?;
     let _pins = pin_directories(target.parent().context("Setup parent")?)?;
     let mut file = open_pinned(&target)?;
-    let new = verify_setup(&target, &file, release)?;
+    let new = verify_setup(&file, release)?;
     ensure!(
         new.install_scope == old.install_scope && new.updates == old.updates,
         "delta cannot change scope or configured update source"
     );
     file.rewind()?;
-    let base_sha256 = media.digest(&NEVER_CANCEL)?;
     let temp = output.with_extension(format!(
         "avdelta-{}-{}.part",
         std::process::id(),
@@ -244,7 +243,11 @@ pub fn publish_delta(
     let opened = fresh(&temp)?;
     let _cleanup = StagingFile(temp.clone());
     let mut patch = opened;
-    crate::delta::create(&mut media, &mut file, &mut patch)?;
+    // The chunk indexer already reads the whole base in order.
+    let mut indexed = crate::DigestReader::new(&mut media);
+    crate::delta::create(&mut indexed, &mut file, &mut patch)?;
+    let base_sha256 = hex::encode(indexed.digest.finalize());
+    ensure!(media.pos == media.len, "truncated delta base");
     let size = patch.metadata()?.len();
     if size >= release.size {
         return Ok(());

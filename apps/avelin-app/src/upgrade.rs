@@ -1,5 +1,8 @@
 //! Upgrade preflight and evidence. The Rust worker owns deployment and restoration.
-use crate::{execution_files::PinnedFile, resources};
+use crate::{
+    execution_files::{PinnedFile, PinnedReadBatch},
+    resources,
+};
 use anyhow::{Context, Result, ensure};
 use avelin_core::{
     FileResource, Manifest, RECEIPT_NAME, Receipt, ShortcutKind, ShortcutRecord, WindowsPath,
@@ -265,16 +268,78 @@ pub fn verify_registration(value: &Registration, manifest: &Manifest, target: &P
     Ok(())
 }
 
-fn observe(path: &Path) -> Result<Option<OwnedResource>> {
+/// Only for independent reads within one verification barrier. Keep each
+/// reader on adjacent paths and join in input order so the first error and
+/// inventory numbering do not depend on the scheduler.
+fn read_batch<T: Send>(
+    count: usize,
+    inspect: impl Fn(&mut PinnedReadBatch, usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let scan = |range: std::ops::Range<usize>| {
+        let mut reader = PinnedReadBatch::new();
+        range
+            .map(|i| inspect(&mut reader, i))
+            .collect::<Result<Vec<_>>>()
+    };
+    // Even short backup lists can include both an entire offline worker and
+    // large application files. Split those across two readers too.
+    let workers = if (4..=16).contains(&count) {
+        2
+    } else {
+        count.div_ceil(16).min(4)
+    };
+    if workers < 2 {
+        return scan(0..count);
+    }
+    let workers = workers.min(std::thread::available_parallelism().map_or(1, usize::from));
+    if workers == 1 {
+        return scan(0..count);
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(workers);
+        let step = count.div_ceil(workers);
+        for start in (0..count).step_by(step) {
+            let end = count.min(start + step);
+            let scan = &scan;
+            jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || scan(start..end))?);
+        }
+        let mut values = Vec::with_capacity(count);
+        for job in jobs {
+            values.extend(
+                job.join()
+                    .map_err(|_| anyhow::anyhow!("upgrade reader panicked"))??,
+            );
+        }
+        Ok(values)
+    })
+}
+
+pub(crate) fn verify_hashes<'a>(
+    count: usize,
+    resource: impl Fn(usize) -> (PathBuf, &'a str) + Sync,
+) -> Result<()> {
+    read_batch(count, |reader, i| {
+        let (path, expected) = resource(i);
+        ensure!(
+            reader.digest(&path)?.0.eq_ignore_ascii_case(expected),
+            "owned resource changed after verification: {}",
+            path.display()
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn observe(reader: &mut PinnedReadBatch, path: &Path) -> Result<Option<OwnedResource>> {
     reject_reparse(path)?;
     if !path.try_exists()? {
         return Ok(None);
     }
-    let input = PinnedFile::open(path)?;
+    let (sha256, size) = reader.digest(path)?;
     Ok(Some(OwnedResource {
         path: path.into(),
-        sha256: input.sha256()?,
-        size: std::fs::metadata(path)?.len(),
+        sha256,
+        size,
     }))
 }
 
@@ -325,13 +390,16 @@ pub fn prepare(
     ensure_no_pending(target)?;
     let input = PinnedFile::open(&target.join(".avelin/manifest.json"))
         .context("upgrade requires the existing installed manifest")?;
-    let old: Manifest = serde_json::from_slice(&input.read_bytes()?)?;
+    let bytes = input.read_bytes()?;
+    let old: Manifest = serde_json::from_slice(&bytes)?;
     old.validate()?;
-    let manifest_file_sha256 = input.sha256()?;
-    let (receipt, receipt_sha256) = resources::read_receipt_with_hash(&old, target, sid)?;
+    let manifest_file_sha256 = avelin_core::hash_bytes(&bytes);
+    drop(bytes);
+    let receipt_input =
+        PinnedFile::open(&target.join(RECEIPT_NAME)).context("no readable installation receipt")?;
+    let (receipt, receipt_sha256) =
+        resources::read_pinned_receipt(&receipt_input, &old, target, sid)?;
     let worker = PinnedFile::open(&target.join("uninstall.exe"))?;
-    resources::validate_backend(&worker, &old)
-        .context("upgrade requires an existing Rust installation; uninstall the older product with its original installer first")?;
     ensure!(
         manifest.app_id == old.app_id && manifest.install_scope == old.install_scope,
         "upgrade product identity conflicts with the existing installation"
@@ -368,31 +436,61 @@ pub fn prepare(
     .iter()
     .map(|file| (WindowsPath::new(&file.path), file))
     .collect();
-    for file in &receipt.files {
-        let path = target.join(&file.path);
-        if let Some(current) = observe(&path)? {
-            let incoming = compared.get(&WindowsPath::new(&file.path));
-            if current.sha256 == file.sha256 && current.size == file.size {
-                if incremental && incoming.copied() == Some(file) {
-                    reused.push(current);
-                    continue;
+    enum State {
+        Reuse(OwnedResource),
+        Backup(OwnedResource),
+        Preserve(OwnedResource),
+        Absent(PathBuf),
+    }
+    let scan_installed = || {
+        read_batch(receipt.files.len(), |reader, i| {
+            let file = &receipt.files[i];
+            let path = target.join(&file.path);
+            if let Some(current) = observe(reader, &path)? {
+                let incoming = compared.get(&WindowsPath::new(&file.path));
+                if current.sha256 == file.sha256 && current.size == file.size {
+                    if incremental && incoming.copied() == Some(file) {
+                        return Ok(State::Reuse(current));
+                    }
+                    Ok(State::Backup(current))
+                } else {
+                    ensure!(
+                        modify || incoming.is_none(),
+                        "upgrade would overwrite a modified installed file: {}",
+                        path.display()
+                    );
+                    Ok(State::Preserve(current))
                 }
-                backup.push(current);
             } else {
-                ensure!(
-                    modify || incoming.is_none(),
-                    "upgrade would overwrite a modified installed file: {}",
-                    path.display()
-                );
-                preserved.push(current);
+                Ok(State::Absent(path))
             }
-        } else {
-            previously_absent.push(path);
+        })
+    };
+    // Both inputs are read-only here. Keep the worker pinned while its
+    // archive is verified alongside the independent installed file scan.
+    let (worker_sha256, states) = std::thread::scope(|scope| -> Result<_> {
+        let verification = std::thread::Builder::new().spawn_scoped(scope, || {
+            resources::validate_backend_with_sha256(&worker, &old)
+                .context("upgrade requires an existing Rust installation; uninstall the older product with its original installer first")
+        })?;
+        let states = scan_installed();
+        let hash = verification
+            .join()
+            .map_err(|_| anyhow::anyhow!("worker verifier panicked"))??;
+        Ok((hash, states?))
+    })?;
+    for state in states {
+        match state {
+            State::Reuse(item) => reused.push(item),
+            State::Backup(item) => backup.push(item),
+            State::Preserve(item) => preserved.push(item),
+            State::Absent(path) => previously_absent.push(path),
         }
     }
     let mut owned = resource_paths(&backup);
     owned.extend(resource_paths(&reused));
-    for file in &selected_files {
+    let missing = read_batch(selected_files.len(), |_, i| {
+        let file = &selected_files[i];
         let path = target.join(&file.path);
         check_destination(&path, target)?;
         if path.try_exists()? {
@@ -402,44 +500,58 @@ pub fn prepare(
                 "upgrade destination conflicts with an unknown or modified resource: {}",
                 path.display()
             );
+            Ok(None)
         } else {
-            previously_absent.push(path);
+            Ok(Some(path))
         }
-    }
-    for (relative, expected) in [
-        (RECEIPT_NAME, receipt_sha256.as_str()),
-        (".avelin/manifest.json", manifest_file_sha256.as_str()),
-        (
-            ".avelin/avelin-app.exe",
-            old.runtime_sha256
-                .as_deref()
-                .context("old runtime hash missing")?,
-        ),
-        (
-            "uninstall.exe",
-            receipt
-                .uninstaller_sha256
-                .as_deref()
-                .context("old uninstaller hash missing; use its original runtime")?,
-        ),
+    })?;
+    previously_absent.extend(missing.into_iter().flatten());
+    // The receipt, manifest and worker are still pinned against writes and
+    // replacement. Bind the original digests to the same checked handles.
+    for (relative, file, sha256) in [
+        (RECEIPT_NAME, &receipt_input, &receipt_sha256),
+        (".avelin/manifest.json", &input, &manifest_file_sha256),
     ] {
-        let path = target.join(relative);
-        let item = observe(&path)?
-            .with_context(|| format!("missing installed component: {}", path.display()))?;
-        ensure!(
-            item.sha256.eq_ignore_ascii_case(expected),
-            "installed component changed: {}",
-            path.display()
-        );
-        if incremental
-            && relative == ".avelin/avelin-app.exe"
-            && old.runtime_sha256 == manifest.runtime_sha256
-        {
-            reused_runtime = Some(item);
-        } else {
-            backup.push(item);
-        }
+        reject_reparse(&target.join(relative))?;
+        backup.push(OwnedResource {
+            path: target.join(relative),
+            sha256: sha256.clone(),
+            size: file.checked_size()?,
+        });
     }
+    let mut reader = PinnedReadBatch::new();
+    let runtime = target.join(".avelin/avelin-app.exe");
+    let item = observe(&mut reader, &runtime)?
+        .with_context(|| format!("missing installed component: {}", runtime.display()))?;
+    let expected = old
+        .runtime_sha256
+        .as_deref()
+        .context("old runtime hash missing")?;
+    ensure!(
+        item.sha256.eq_ignore_ascii_case(expected),
+        "installed component changed: {}",
+        item.path.display()
+    );
+    if incremental && old.runtime_sha256 == manifest.runtime_sha256 {
+        reused_runtime = Some(item);
+    } else {
+        backup.push(item);
+    }
+    let expected = receipt
+        .uninstaller_sha256
+        .as_deref()
+        .context("old uninstaller hash missing; use its original runtime")?;
+    ensure!(
+        worker_sha256.eq_ignore_ascii_case(expected),
+        "installed component changed: {}",
+        worker.path().display()
+    );
+    reject_reparse(worker.path())?;
+    backup.push(OwnedResource {
+        path: target.join("uninstall.exe"),
+        sha256: worker_sha256,
+        size: worker.checked_size()?,
+    });
     let mut shortcuts = Vec::new();
     for (kind, selected) in [
         (ShortcutKind::Desktop, desktop),
@@ -447,7 +559,7 @@ pub fn prepare(
     ] {
         let path = resources::shortcut_path(manifest.install_scope, &manifest.app_id, kind)?;
         let old_record = receipt.shortcuts.iter().find(|item| item.kind == kind);
-        if let Some(current) = observe(&path)? {
+        if let Some(current) = observe(&mut reader, &path)? {
             match old_record {
                 Some(record) if current.sha256.eq_ignore_ascii_case(&record.sha256) => {
                     backup.push(current)
@@ -542,15 +654,17 @@ pub fn check_space(
 }
 
 pub fn verify_preserved(previous: &PreviousInstallation) -> Result<()> {
-    for item in &previous.preserved {
-        let current =
-            observe(&item.path)?.context("preserved user resource is missing after upgrade")?;
+    read_batch(previous.preserved.len(), |reader, i| {
+        let item = &previous.preserved[i];
+        let current = observe(reader, &item.path)?
+            .context("preserved user resource is missing after upgrade")?;
         ensure!(
             current.sha256 == item.sha256 && current.size == item.size,
             "preserved resource changed: {}",
             item.path.display()
         );
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -595,12 +709,10 @@ pub fn verify_removed(
 }
 
 pub fn verify_rollback(previous: &PreviousInstallation, target: &Path) -> Result<()> {
-    for item in previous
-        .backup
-        .iter()
-        .chain(&previous.reused)
-        .chain(&previous.reused_runtime)
-    {
+    for items in [&previous.backup, &previous.reused] {
+        verify_hashes(items.len(), |i| (items[i].path.clone(), &items[i].sha256))?;
+    }
+    if let Some(item) = &previous.reused_runtime {
         resources::confirm_owned_hash(&item.path, &item.sha256)?;
     }
     for path in &previous.previously_absent {
@@ -684,6 +796,43 @@ pub fn verify_journal(path: &Path, task_id: &str, terminal: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_batches_preserve_inventory_order_and_report_earliest_failure() {
+        for count in [0, 1, 16, 17, 65, 1025] {
+            let values = read_batch(count, |_, i| Ok(i)).unwrap();
+            assert_eq!(values, (0..count).collect::<Vec<_>>());
+        }
+        let error = read_batch(128, |_, i| {
+            if i == 3 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            ensure!(!matches!(i, 3 | 65 | 101), "mismatch at {i}");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "mismatch at 3");
+    }
+
+    #[test]
+    fn batch_verification_honours_each_expected_digest_and_each_new_phase() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("parent-file");
+        std::fs::write(&path, b"old").unwrap();
+        let expected = avelin_core::hash_bytes(b"old");
+        let invalid = avelin_core::hash_bytes(b"new");
+        verify_hashes(67, |_| (path.clone(), &expected)).unwrap();
+        assert!(
+            verify_hashes(67, |i| (
+                path.clone(),
+                if i == 31 { &invalid } else { &expected }
+            ))
+            .is_err()
+        );
+        std::fs::write(&path, b"new").unwrap();
+        assert!(verify_hashes(67, |_| (path.clone(), &expected)).is_err());
+        verify_hashes(67, |_| (path.clone(), &invalid)).unwrap();
+    }
 
     #[test]
     fn indexed_paths_match_windows_aliases_without_overlapping_distinct_resources() {

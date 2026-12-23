@@ -57,6 +57,8 @@ avelin-cli build --config .\project\avelin.toml `
 
 构建输出 JSON 含 `engine: "rust"`、`setup`、`backend`、`manifest`、`stage`、`signed`、`files`、`runtime_path`、`rust_worker_path` 和 `tool_version`，路径记录实际选用的组件。
 
+Windows 的 `stage` 目录仅保留诊断记录 `build.json`。构建中的临时文件位于输出目录，使用随机名称 `.avelin-*.part`。成功时它们会改名为正式产物，原临时路径随之失效。构建中断可能留下临时文件或已发布的辅助文件。根据本次记录核对后再清理，重试请使用新的输出路径。分发时只需成功构建的 Setup。
+
 ### 载荷格式与统计
 
 Windows `build` 默认写入 P002。相同原始长度和 SHA-256 的文件只保存一份内容。小于 1,024 字节的条目直接保存，其他条目按 256 KiB 分块，仅当 zlib 压缩后更小时才保存压缩块。已压缩的资源可能几乎没有收益，块头也占空间。
@@ -82,6 +84,20 @@ Windows `build` 默认写入 P002。相同原始长度和 SHA-256 的文件只�
 构建输出 Setup 及 `.backend.exe`、`.manifest.json` 副产物，沿用已有“不得覆盖”保护。Setup 是给应用用户使用的完整入口；副产物用于诊断与核验。构建只生成文件，不执行安装，也不等于安装成功。
 
 运行步骤见[接入指南](getting-started.md#安装升级卸载)，退出码和恢复约定见[兼容约定](compatibility.md)。`replay` 重放已解码事件用于检查状态映射；`diagnose --session <目录>` 只读观察已有任务，不会移除锁、修改标记或执行恢复。
+
+Windows 协调器完成后端观察后写出的任务报告包含可选的 `startup_ms`。各字段为整数毫秒，排除进入协调器之前的进程加载和等待用户操作的时间。旧版本、预检阻断和提前结束的报告可能没有该对象。
+
+| 字段 | 计时范围 |
+| --- | --- |
+| `package_open` | 打开安装包、验证外层和读取清单 |
+| `backend_extract_verify` | 准备并验证后端，包括嵌入后端的提取 |
+| `discovery` | 识别已安装版本、维护状态和组件选集 |
+| `preflight` | 提交前检查进程占用和依赖 |
+| `inventory` | 升级或修改组件时核对旧资源、准备备份清单 |
+| `prepare` | 其余执行准备，包括生成任务计划 |
+| `spawn` | 创建后端进程及建立进程守卫 |
+
+原有 `elapsed_ms` 仍从调用后端进程创建开始计算，已包含 `spawn`。若要测量从用户启动到退出的总时间，应从外部观测进程生命周期。
 
 ## 检查与恢复中断事务
 

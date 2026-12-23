@@ -17,8 +17,9 @@ pub fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 /// Validate the pinned worker before any process launch or installed-state mutation.
-pub fn validate_backend(backend: &PinnedFile, manifest: &Manifest) -> Result<()> {
-    avelin_core::verify_native_backend(backend.path(), manifest)
+pub fn validate_backend_with_sha256(backend: &PinnedFile, manifest: &Manifest) -> Result<String> {
+    backend
+        .verified_worker_hash(manifest)
         .context("only a packaged Rust worker is supported; rebuild with the current developer kit")
 }
 
@@ -112,9 +113,23 @@ pub fn read_receipt_with_hash(
 ) -> Result<(Receipt, String)> {
     let input =
         PinnedFile::open(&target.join(RECEIPT_NAME)).context("no readable installation receipt")?;
-    let receipt = serde_json::from_slice(&input.read_bytes()?)?;
+    read_pinned_receipt(&input, manifest, target, user_sid)
+}
+
+pub(crate) fn read_pinned_receipt(
+    input: &PinnedFile,
+    manifest: &Manifest,
+    target: &Path,
+    user_sid: &str,
+) -> Result<(Receipt, String)> {
+    ensure!(
+        same_path(input.path(), &target.join(RECEIPT_NAME)),
+        "pinned receipt has an unexpected location"
+    );
+    let bytes = input.read_bytes()?;
+    let receipt = serde_json::from_slice(&bytes)?;
     validate_receipt(&receipt, manifest, target, user_sid)?;
-    Ok((receipt, input.sha256()?))
+    Ok((receipt, hash_bytes(&bytes)))
 }
 
 /// A fresh read may confirm ownership, but may never replace its expected hash.
@@ -319,7 +334,7 @@ mod tests {
         let worker = fixture.0.join("worker.exe");
         fs::write(&worker, b"inert executable without a native package").unwrap();
         let input = PinnedFile::open(&worker).unwrap();
-        assert!(validate_backend(&input, &manifest).is_err());
+        assert!(validate_backend_with_sha256(&input, &manifest).is_err());
         drop(input);
 
         let mut payload = avelin_core::native_payload::MAGIC.to_vec();
@@ -338,18 +353,36 @@ mod tests {
         let packaged = fixture.0.join("packaged.exe");
         avelin_core::assemble(&worker, &packed_payload, &manifest, &packaged).unwrap();
         let input = PinnedFile::open(&packaged).unwrap();
-        validate_backend(&input, &manifest).unwrap();
+        assert_eq!(
+            validate_backend_with_sha256(&input, &manifest).unwrap(),
+            avelin_core::hash_file(input.path()).unwrap()
+        );
         let mut mismatch = manifest.clone();
         mismatch.app_version = "99.0.0".into();
-        assert!(validate_backend(&input, &mismatch).is_err());
+        assert!(validate_backend_with_sha256(&input, &mismatch).is_err());
         drop(input);
+
+        // A valid inner overlay does not authenticate the executable prefix.
+        // The extracted copy must also match the digest from the outer layer.
+        let mut altered = fs::read(&packaged).unwrap();
+        let original = hash_bytes(&altered);
+        altered[0] ^= 1;
+        fs::write(&packaged, &altered).unwrap();
+        let directory = crate::execution_files::PinnedDirectory::open(&fixture.0).unwrap();
+        let mut source =
+            std::io::Read::take(fs::File::open(&packaged).unwrap(), altered.len() as u64);
+        let result =
+            crate::execution_files::extract_backend(&directory, &mut source, &original, &manifest);
+        assert!(
+            result.is_err_and(|error| error.to_string().contains("extracted worker hash mismatch"))
+        );
 
         payload[0] ^= 1;
         fs::write(&packed_payload, payload).unwrap();
         let invalid = fixture.0.join("invalid.exe");
         avelin_core::assemble(&worker, &packed_payload, &manifest, &invalid).unwrap();
         let input = PinnedFile::open(&invalid).unwrap();
-        assert!(validate_backend(&input, &manifest).is_err());
+        assert!(validate_backend_with_sha256(&input, &manifest).is_err());
     }
 
     #[test]

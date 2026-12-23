@@ -46,10 +46,10 @@ fn prepare_inputs(root: &Path, user_sid: &str) -> Result<PreparedMaintenance> {
     let backend = PinnedFile::open(&root.join("uninstall.exe"))
         .context("installed offline payload is unavailable; use the original Setup to repair")?;
     ensure!(
-        receipt.uninstaller_sha256.as_deref() == Some(backend.sha256()?.as_str()),
+        receipt.uninstaller_sha256.as_deref()
+            == Some(resources::validate_backend_with_sha256(&backend, &manifest)?.as_str()),
         "installed offline payload was changed; use the original Setup to repair"
     );
-    resources::validate_backend(&backend, &manifest)?;
     let runtime = PinnedFile::open(&root.join(".avelin/avelin-app.exe")).context(
         "installed maintenance runtime is unavailable; use the original Setup to repair",
     )?;
@@ -174,7 +174,7 @@ mod tests {
             Some(prepared.backend.sha256().unwrap().as_str()),
             fixture.receipt.uninstaller_sha256.as_deref()
         );
-        resources::validate_backend(&prepared.backend, &fixture.manifest).unwrap();
+        resources::validate_backend_with_sha256(&prepared.backend, &fixture.manifest).unwrap();
         // A repair may replace these immediately; returning source pins would
         // make these writes fail with sharing violations on Windows.
         fs::write(

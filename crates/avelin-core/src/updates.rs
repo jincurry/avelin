@@ -208,9 +208,9 @@ pub fn release_for_setup(setup: &Path, setup_url: &str, channel: &str) -> Result
         "Setup exceeds supported update size"
     );
     verify_windows_header(&mut file, size)?;
-    file.seek(SeekFrom::Start(0))?;
-    let manifest =
-        crate::embedded_manifest(&setup)?.context("Setup has no embedded Avelin package")?;
+    let (manifest, sha256) = crate::overlay_file(file.try_clone()?)?
+        .context("Setup has no embedded Avelin package")?
+        .verify_whole(crate::discard_backend)?;
     let release = UpdateRelease {
         delta: None,
         schema_version: 1,
@@ -220,14 +220,14 @@ pub fn release_for_setup(setup: &Path, setup_url: &str, channel: &str) -> Result
         platform: "windows-x64".into(),
         setup_url: setup_url.to_owned(),
         size,
-        sha256: crate::hash_reader(&mut file, &mut [0; 64 * 1024])?,
+        sha256,
     };
     release.validate()?;
     // On Windows the pinned file denies writes and replacements. The feed
     // fields above come directly from that file, including the checked overlay.
     // Hosts without Windows sharing semantics retain the independent recheck.
     #[cfg(not(windows))]
-    verify_setup(&setup, &file, &release)?;
+    verify_setup(&file, &release)?;
     Ok(release)
 }
 
@@ -325,7 +325,7 @@ fn publish_verified(
     let mut writer = opened;
     fill(&mut writer, &staging)?;
     writer.sync_all()?;
-    verify_setup(&staging, &writer, release)?;
+    verify_setup(&writer, release)?;
     ensure!(!cancel.load(Ordering::SeqCst), "update download cancelled");
     publish_open_file(&writer, &staging, &destination, directories.last())?;
     drop(writer);
@@ -333,7 +333,7 @@ fn publish_verified(
     let file = open_pinned(&destination)?;
     // Recheck after acquiring the final non-write/non-delete handle. Never use
     // a digest from an earlier pathname lookup to authorize execution.
-    let manifest = verify_setup(&destination, &file, release)?;
+    let manifest = verify_setup(&file, release)?;
     Ok(DownloadedUpdate {
         transfer,
         path: destination,
@@ -352,29 +352,20 @@ impl Drop for StagingFile {
 }
 
 /// Verify the platform and embedded product/version as well as network hashes.
-fn verify_setup(path: &Path, file: &File, release: &UpdateRelease) -> Result<crate::Manifest> {
+fn verify_setup(file: &File, release: &UpdateRelease) -> Result<crate::Manifest> {
     ensure!(
         file.metadata()?.len() == release.size,
         "update length mismatch"
     );
     let mut reader = file.try_clone()?;
-    reader.seek(SeekFrom::Start(0))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
+    verify_windows_header(&mut reader, release.size)?;
+    let (manifest, digest) = crate::overlay_file(reader)?
+        .context("update has no embedded Avelin package")?
+        .verify_whole(crate::discard_backend)?;
     ensure!(
-        hex::encode(digest.finalize()).eq_ignore_ascii_case(&release.sha256),
+        digest.eq_ignore_ascii_case(&release.sha256),
         "update file changed after download"
     );
-    verify_windows_header(&mut reader, release.size)?;
-    let manifest =
-        crate::embedded_manifest(path)?.context("update has no embedded Avelin package")?;
     ensure!(
         manifest.app_id == release.app_id && manifest.app_version == release.version,
         "downloaded Setup product/version differs from update feed"
@@ -406,7 +397,7 @@ fn verify_windows_header(reader: &mut File, size: u64) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn pin_directories(parent: &Path) -> Result<Vec<File>> {
+pub(crate) fn pin_directories(parent: &Path) -> Result<Vec<File>> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let mut prefixes: Vec<_> = parent.ancestors().collect();
     prefixes.reverse();
@@ -469,7 +460,7 @@ fn publish_new(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn publish_open_file(
+pub(crate) fn publish_open_file(
     file: &File,
     source: &Path,
     destination: &Path,

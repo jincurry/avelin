@@ -406,8 +406,38 @@ mod windows {
             }
             guard.close(&mut report);
         }
-        for (path, wide) in existing.iter().zip(&wide) {
-            probe(path, wide, &mut report);
+        // Restart Manager remains one ordered session. Only the independent
+        // read-only access probes run concurrently, after the session closes.
+        let readers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+            .min(existing.len().div_ceil(32));
+        if readers <= 1 {
+            for (path, wide) in existing.iter().zip(&wide) {
+                probe(path, wide, &mut report);
+            }
+        } else {
+            std::thread::scope(|scope| -> Result<()> {
+                let mut jobs = Vec::with_capacity(readers);
+                let step = existing.len().div_ceil(readers);
+                for (names, paths) in existing.chunks(step).zip(wide.chunks(step)) {
+                    jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let mut result = UsageReport::default();
+                        for (name, path) in names.iter().zip(paths) {
+                            probe(name, path, &mut result);
+                        }
+                        result
+                    })?);
+                }
+                for job in jobs {
+                    let result = job
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("usage probe panicked"))?;
+                    report.locked_files.extend(result.locked_files);
+                    report.issues.extend(result.issues);
+                }
+                Ok(())
+            })?;
         }
         report
             .processes

@@ -1,4 +1,8 @@
-"""Compare two Windows Release CLIs with the same inputs. Never executes a Setup."""
+"""Compare Windows Release CLIs using the same components. Never executes Setup.
+
+The default build comparison requires byte-identical P002 outputs. Stage metrics
+describe retained files after the CLI exits, not peak disk usage or total I/O.
+"""
 import argparse
 import ctypes
 from ctypes import wintypes
@@ -6,7 +10,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import shutil
+import stat
 import statistics
 import subprocess
 import time
@@ -42,17 +48,71 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def build_evidence(dest, hashes, worker, version):
+    """Measure only the fresh run directory, never traverse a path from stdout."""
+    report = json.loads((dest / "stdout.json").read_text(encoding="utf-8"))
+    with (dest / "Setup.backend.exe").open("rb") as backend:
+        backend.seek(worker.stat().st_size)
+        magic = backend.read(16)
+        actual = int.from_bytes(backend.read(4), "little")
+    if (magic != f"AVELIN-RUST-P{version:03d}".encode() or actual != version
+            or report.get("payload", {}).get("version", 1) != version):
+        raise RuntimeError(f"Expected payload P{version:03d} in {dest}")
+
+    # Include any leftover intermediates even when the builder no longer
+    # returns a stage field. A hard link doesn't consume a second file's bytes.
+    by_hash = {value: name for name, value in hashes.items()}
+    outputs = {name: (dest / name).stat() for name in hashes}
+    sizes = {info.st_size for info in outputs.values()}
+    seen = {info.st_ino for info in outputs.values()}
+    pending = [dest]
+    files = {}
+    separate = duplicates = 0
+    while pending:
+        for path in sorted(pending.pop().iterdir()):
+            if path.parent == dest and (path.name in hashes or path.name == "stdout.json"):
+                continue
+            info = path.lstat()
+            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise RuntimeError(f"Unexpected reparse point in build output: {path}")
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError(f"Unexpected build output: {path}")
+            match = by_hash.get(digest(path)) if info.st_size in sizes else None
+            linked = bool(info.st_ino and info.st_ino in seen)
+            seen.add(info.st_ino)
+            if not linked:
+                separate += info.st_size
+                if match:
+                    duplicates += info.st_size
+            files[path.relative_to(dest).as_posix()] = dict(
+                bytes=info.st_size, matches_output=match, shared_file=linked)
+    return dict(payload_version=version, stage_files=files,
+                stage_bytes=sum(item["bytes"] for item in files.values()),
+                stage_unique_bytes=separate, stage_duplicate_output_bytes=duplicates,
+                output_bytes={name: info.st_size for name, info in outputs.items()})
+
+
 def fixture(root, sample, case, count, mib):
     payload = root / "payload"
     payload.mkdir(parents=True)
     shutil.copyfile(sample, payload / "app.exe")
     paths = ["app.exe"]
-    if case == "large":
+    if case in ("large", "mixed"):
         with (payload / "large.bin").open("xb") as f:
             block = bytes(range(256)) * 4096
             for _ in range(mib):
                 f.write(block)
         paths.append("large.bin")
+        if case == "mixed":
+            rng = random.Random(1042)
+            with (payload / "random.bin").open("xb") as f:
+                for _ in range(mib):
+                    f.write(rng.randbytes(1024 * 1024))
+            shutil.copyfile(payload / "random.bin", payload / "copy.bin")
+            paths += ["random.bin", "copy.bin"]
     else:
         if case == "rules":
             count = min(count, 1000)
@@ -98,10 +158,14 @@ def benchmark(args):
     print(root, flush=True)
     report = {"tools": {p.name: digest(p) for p in [runtime, worker, sample]},
               "cli": cli_hashes,
-              "repeats": args.repeats, "large_mib": args.mib, "results": []}
+              "repeats": args.repeats, "large_mib": args.mib, "results": [],
+              "stage_measurement": "Retained after CLI exit. Unique bytes exclude hard links. "
+                                   "Duplicate output bytes count separate identical files."}
     for case in args.cases:
         config, files = fixture(root / case, sample, case, args.files, args.mib)
         for operation in (["check"] if case == "rules" else ["check", "build", "update-feed"]):
+            if args.build_only and operation != "build":
+                continue
             if case == "small" and operation == "update-feed":
                 continue
             reference = None
@@ -133,13 +197,19 @@ def benchmark(args):
                         reference = hashes
                     if hashes != reference:
                         raise RuntimeError(f"{case} {operation} output differs from the reference")
+                    if operation == "build":
+                        result.update(build_evidence(dest, hashes, worker, 1 if args.legacy_after else 2))
                     result.update(tool=name, iteration=iteration)
                     results.append(result)
-                    print(case, operation, result, flush=True)
+                    print(case, operation, {k: v for k, v in result.items() if k != "stage_files"}, flush=True)
+            keys = ["ms", "peak_bytes"]
+            if operation == "build":
+                keys += ["stage_bytes", "stage_unique_bytes", "stage_duplicate_output_bytes"]
             medians = {name: {key: statistics.median(r[key] for r in results if r["tool"] == name)
-                              for key in ("ms", "peak_bytes")} for name in clis}
+                              for key in keys} for name in clis}
             report["results"].append(dict(case=case, files=files, operation=operation,
-                                           median=medians, samples=results, sha256=reference))
+                                           median=medians, samples=results, sha256=reference,
+                                           identical_outputs=True))
             (root / "results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             print("Median", case, operation, medians, flush=True)
 
@@ -148,14 +218,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ["before", "after", "tools"]:
         parser.add_argument("--" + name, required=True, type=Path, help="Path to the binary directory")
-    parser.add_argument("--cases", nargs="+", choices=["rules", "small", "large"],
-                        default=["rules", "small", "large"])
+    parser.add_argument("--cases", nargs="+", choices=["rules", "small", "large", "mixed"],
+                        default=["rules", "small", "large"],
+                        help="mixed uses --mib each of compressible, random and duplicate data")
+    parser.add_argument("--build-only", action="store_true", help="Skip check and update-feed timings")
     parser.add_argument("--files", type=int, default=10000)
     parser.add_argument("--mib", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--legacy-after", action="store_true",
                         help="Compare P001 output with an older CLI that predates packed payloads")
     options = parser.parse_args()
+    if options.build_only:
+        options.cases = [case for case in options.cases if case != "rules"]
+        if not options.cases:
+            parser.error("--build-only requires a small, large or mixed case")
     if os.name != "nt" or not 2 <= options.files <= 10000 or not 1 <= options.mib <= 256 or not 1 <= options.repeats <= 10:
         parser.error("Requires Windows, 2..10000 files, 1..256 MiB and 1..10 repetitions")
     benchmark(options)

@@ -301,7 +301,7 @@ pub fn legacy_selection(new: &Manifest, receipt: &Receipt) -> Result<LegacySelec
     let old_paths: BTreeSet<_> = receipt
         .files
         .iter()
-        .map(|file| crate::model::WindowsPath(file.path.clone()))
+        .map(|file| crate::model::WindowsPath::new(&file.path))
         .collect();
     for component in new.components.iter().filter(|c| !c.required) {
         let mut old_count = 0;
@@ -311,7 +311,7 @@ pub fn legacy_selection(new: &Manifest, receipt: &Receipt) -> Result<LegacySelec
             .iter()
             .filter(|f| f.component_id.as_deref() == Some(&component.id))
         {
-            if old_paths.contains(&crate::model::WindowsPath(file.path.clone())) {
+            if old_paths.contains(&crate::model::WindowsPath::new(&file.path)) {
                 old_count += 1;
             } else {
                 new_count += 1;

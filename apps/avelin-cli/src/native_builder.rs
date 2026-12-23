@@ -1,6 +1,8 @@
 //! Assemble the Rust worker, payload and runtime into a self-contained installer.
 use anyhow::{Context, Result, ensure};
-use avelin_core::{Manifest, hash_file, native_payload::NativePayload, reject_reparse};
+#[cfg(test)]
+use avelin_core::native_payload::NativePayload;
+use avelin_core::{Manifest, hash_file, reject_reparse};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -25,6 +27,22 @@ fn verify_hash(path: &Path, expected: &str, label: &str) -> Result<()> {
         "{label} changed while building"
     );
     Ok(())
+}
+
+// Overlap independent full-file passes. Both checks must succeed before the
+// next stage, and a thread never outlives the files it reads.
+fn paired<A: Send, B>(
+    background: impl FnOnce() -> Result<A> + Send,
+    foreground: impl FnOnce() -> Result<B>,
+) -> Result<(A, B)> {
+    std::thread::scope(|scope| {
+        let task = std::thread::Builder::new().spawn_scoped(scope, background)?;
+        let result = foreground();
+        let first = task
+            .join()
+            .map_err(|_| anyhow::anyhow!("build check thread panicked"))??;
+        Ok((first, result?))
+    })
 }
 
 fn build_resolved(
@@ -78,41 +96,34 @@ fn build_resolved(
     let staged_backend = stage.join("backend.exe");
     avelin_core::assemble(&staged_worker, &payload, &manifest, &staged_backend)?;
     verify_hash(&staged_worker, &worker_hash, "staged Rust worker")?;
-    verify_hash(&payload, &payload_hash, "staged native payload")?;
     verify_hash(&staged_metadata, &manifest_hash, "staged manifest")?;
-    let (embedded_payload, embedded_manifest) = avelin_core::embedded(&staged_backend)?
-        .context("native backend has no embedded payload")?;
-    ensure!(
-        serde_json::to_vec(&embedded_manifest)? == serde_json::to_vec(&manifest)?,
-        "native backend manifest changed"
-    );
-    NativePayload::parse(&embedded_payload, &manifest)?;
-    drop(embedded_payload);
-    let backend_hash = hash_file(&staged_backend)?;
+    let (backend_hash, _) = paired(
+        || {
+            verify_hash(&payload, &payload_hash, "staged native payload")?;
+            hash_file(&staged_backend)
+        },
+        || avelin_core::verify_native_backend(&staged_backend, &manifest),
+    )?;
     let staged_setup = stage.join("Setup.exe");
     avelin_core::assemble(&staged_runtime, &staged_backend, &manifest, &staged_setup)?;
     verify_hash(&staged_runtime, runtime_hash, "staged runtime")?;
-    verify_hash(&staged_backend, &backend_hash, "staged native backend")?;
-    let (embedded_backend, setup_manifest) =
-        avelin_core::embedded(&staged_setup)?.context("native setup has no embedded backend")?;
-    ensure!(
-        avelin_core::hash_bytes(&embedded_backend) == backend_hash,
-        "setup backend changed"
-    );
-    ensure!(
-        serde_json::to_vec(&setup_manifest)? == serde_json::to_vec(&manifest)?,
-        "setup manifest changed"
-    );
-    drop(embedded_backend);
-    let setup_hash = hash_file(&staged_setup)?;
+    let (setup_hash, _) = paired(
+        || {
+            verify_hash(&staged_backend, &backend_hash, "staged native backend")?;
+            hash_file(&staged_setup)
+        },
+        || avelin_core::verify_setup(&staged_setup, &manifest, &backend_hash),
+    )?;
     // Publish only validated build products, using exclusive creates even when
     // another process creates an output after the diagnostic checks above.
     crate::build_output::copy_new_file(&staged_backend, &backend)?;
     crate::build_output::write_new_file(&metadata, &manifest_bytes)?;
     crate::build_output::copy_new_file(&staged_setup, &output)?;
-    verify_hash(&backend, &backend_hash, "published backend")?;
     verify_hash(&metadata, &manifest_hash, "published manifest")?;
-    verify_hash(&output, &setup_hash, "published setup")?;
+    paired(
+        || verify_hash(&backend, &backend_hash, "published backend"),
+        || verify_hash(&output, &setup_hash, "published setup"),
+    )?;
     Ok(serde_json::json!({
         "engine": "rust", "setup": output, "backend": backend, "manifest": metadata,
         "stage": stage, "signed": false, "files": manifest.files.len(),

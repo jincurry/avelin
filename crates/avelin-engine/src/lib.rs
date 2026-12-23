@@ -14,13 +14,19 @@ use anyhow::Result;
 use avelin_core::{InstallPlan, Manifest, Receipt, ShortcutRecord, native_payload::NativePayload};
 use std::path::Path;
 
+#[derive(Clone, Copy)]
+pub enum Payload<'a> {
+    Memory(&'a NativePayload<'a>),
+    Indexed(&'a avelin_core::native_payload::NativeArchive),
+}
+
 pub struct EngineRequest<'a> {
     pub manifest: &'a Manifest,
     pub plan: &'a InstallPlan,
     pub receipt: &'a Receipt,
     pub session_dir: &'a Path,
     pub worker_exe: &'a Path,
-    pub payload: Option<&'a NativePayload<'a>>,
+    pub payload: Option<Payload<'a>>,
     pub shortcuts: Vec<ShortcutRecord>,
     pub fault_after_files: Option<u64>,
     pub cancel_after_files: Option<u64>,

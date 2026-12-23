@@ -16,6 +16,23 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+// Row text is immutable between changes to selection, language or operation.
+// Keep layout, focus, checkbox state and event handlers live on every render.
+pub(super) struct ComponentLabels {
+    rows: Vec<RowLabels>,
+    summary: SharedString,
+    note: SharedString,
+}
+
+struct RowLabels {
+    id: SharedString,
+    checkbox: SharedString,
+    name: SharedString,
+    description: SharedString,
+    status_size: SharedString,
+    accessibility: SharedString,
+}
+
 impl InstallerView {
     pub(super) fn modify(&self) -> bool {
         self.options.operation == Operation::Modify
@@ -88,6 +105,7 @@ impl InstallerView {
             return;
         }
         component.selected = selected;
+        self.component_labels.take();
         self.accepted = false;
         self.migration_confirmed = false;
         self.state.clear_preflight_blocked();
@@ -130,6 +148,7 @@ impl InstallerView {
             return;
         }
         self.options.operation = operation;
+        self.component_labels.take();
         self.accepted = false;
         self.migration_confirmed = false;
         self.status_note = None;
@@ -138,23 +157,66 @@ impl InstallerView {
         cx.notify();
     }
 
-    pub(super) fn component_size_summary(&self) -> String {
-        let bytes = self
-            .options
-            .components
-            .iter()
-            .filter(|component| component.required || component.selected)
-            .fold(0_u64, |total, component| {
-                total.saturating_add(component.size)
-            });
-        format!(
-            "{} {}",
-            self.localized("所选组件文件", "Selected component files"),
-            size_text(bytes)
-        )
+    fn component_labels(&self) -> &ComponentLabels {
+        self.component_labels.get_or_init(|| {
+            let mut bytes = 0_u64;
+            let mut rows = Vec::with_capacity(self.options.components.len());
+            let changing = self.modify() || self.upgrade();
+            for component in &self.options.components {
+                if component.required || component.selected {
+                    bytes = bytes.saturating_add(component.size);
+                }
+                let name = self.localized(&component.name.0, &component.name.1);
+                let description =
+                    self.localized(&component.description.0, &component.description.1);
+                let status = if component.required {
+                    self.localized("必选", "Required")
+                } else if changing && component.selected && !component.installed {
+                    self.localized("将添加", "Will add")
+                } else if changing && !component.selected && component.installed {
+                    self.localized("将移除", "Will remove")
+                } else if component.installed {
+                    self.localized("已安装", "Installed")
+                } else if self.upgrade() {
+                    self.localized("未安装", "Not installed")
+                } else {
+                    self.localized("可选", "Optional")
+                };
+                let size = size_text(component.size);
+                rows.push(RowLabels {
+                    id: component.id.clone().into(),
+                    checkbox: format!("component-{}", component.id).into(),
+                    status_size: format!("{status} · {size}").into(),
+                    accessibility: format!("{name}，{description}，{size}，{status}").into(),
+                    name: name.into(),
+                    description: description.into(),
+                });
+            }
+            let summary: SharedString = format!(
+                "{} {}",
+                self.localized("所选组件文件", "Selected component files"),
+                size_text(bytes)
+            ).into();
+            let note = if self.macos() {
+                summary.clone()
+            } else {
+                format!(
+                    "{summary}；{} {}。{}",
+                    self.localized("另保留维护文件", "Additional maintenance files"),
+                    size_text(self.options.maintenance_bytes),
+                    self.localized("安装包仍包含全部组件；执行前会另行检查临时空间。", "The installer contains all components. Temporary space is checked before execution."),
+                ).into()
+            };
+            ComponentLabels { rows, summary, note }
+        })
+    }
+
+    pub(super) fn component_size_summary(&self) -> SharedString {
+        self.component_labels().summary.clone()
     }
 
     pub(super) fn render_components(&self, cx: &mut Context<Self>) -> AnyElement {
+        let labels = self.component_labels();
         let editable = self.picker.can_edit(self.phase()) && self.state.ready_for_action();
         let muted = if self.options.dark {
             rgb(0xa7b5ae)
@@ -173,51 +235,80 @@ impl InstallerView {
                 let container = container.test_support();
                 container
             })
-            .flex().flex_col().gap_2()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(self.localized("安装组件", "Components")))
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(
-                div().flex().flex_col().border_1().border_color(border).rounded_md()
-                    .children(self.options.components.iter().map(|component| {
-                        let id = component.id.clone();
-                        let name = self.localized(&component.name.0, &component.name.1);
-                        let description = self.localized(&component.description.0, &component.description.1);
-                        let status = if component.required {
-                            self.localized("必选", "Required")
-                        } else if (self.modify() || self.upgrade()) && component.selected && !component.installed {
-                            self.localized("将添加", "Will add")
-                        } else if (self.modify() || self.upgrade()) && !component.selected && component.installed {
-                            self.localized("将移除", "Will remove")
-                        } else if component.installed {
-                            self.localized("已安装", "Installed")
-                        } else if self.upgrade() {
-                            self.localized("未安装", "Not installed")
-                        } else {
-                            self.localized("可选", "Optional")
-                        };
-                        let size = size_text(component.size);
-                        Checkbox::new(SharedString::from(format!("component-{}", component.id)))
-                            .w_full().p_2()
-                            .checked(component.required || component.selected)
-                            .disabled(!editable || component.required)
-                            .accessibility_label(format!("{name}，{description}，{size}，{status}"))
-                            .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                                .child(div().flex().items_center().justify_between().gap_2()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
-                                    .child(div().flex_shrink_0().text_xs().text_color(muted).child(format!("{status} · {size}"))))
-                                .child(div().text_xs().text_color(muted).whitespace_normal().child(description)))
-                            // Stable IDs let the kit preserve focus on this checkbox across renders.
-                            .on_change(cx.listener(move |view, checked, _, cx| view.set_component(&id, *checked, cx)))
-                    })),
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.localized("安装组件", "Components")),
             )
-            .child(div().text_xs().text_color(muted).whitespace_normal().child(if self.macos() {
-                self.component_size_summary()
-            } else { format!(
-                "{}；{} {}。{}",
-                self.component_size_summary(),
-                self.localized("另保留维护文件", "Additional maintenance files"),
-                size_text(self.options.maintenance_bytes),
-                self.localized("安装包仍包含全部组件；执行前会另行检查临时空间。", "The installer contains all components. Temporary space is checked before execution."),
-            ) }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_md()
+                    .children(self.options.components.iter().zip(&labels.rows).map(
+                        |(component, row)| {
+                            let id = row.id.clone();
+                            Checkbox::new(row.checkbox.clone())
+                                .w_full()
+                                .p_2()
+                                .checked(component.required || component.selected)
+                                .disabled(!editable || component.required)
+                                .accessibility_label(row.accessibility.clone())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(row.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(row.status_size.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .whitespace_normal()
+                                                .child(row.description.clone()),
+                                        ),
+                                )
+                                // Stable IDs let the kit preserve focus on this checkbox across renders.
+                                .on_change(cx.listener(move |view, checked, _, cx| {
+                                    view.set_component(&id, *checked, cx)
+                                }))
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .whitespace_normal()
+                    .child(labels.note.clone()),
+            )
             .into_any_element()
     }
 

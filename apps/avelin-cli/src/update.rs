@@ -25,8 +25,8 @@ pub fn publish(setup: &Path, setup_url: &str, channel: &str, output: &Path) -> R
 /// binds the feed and product. A URL from the command line cannot replace it.
 pub fn check(setup: &Path, download: Option<&Path>) -> Result<()> {
     reject_reparse(setup)?;
-    let (_, manifest) =
-        avelin_core::embedded(setup)?.context("Setup has no embedded Avelin package")?;
+    let manifest =
+        avelin_core::embedded_manifest(setup)?.context("Setup has no embedded Avelin package")?;
     let config = manifest
         .updates
         .as_ref()

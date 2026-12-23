@@ -15,7 +15,8 @@ pub use components::{
     legacy_selection, parse_selection, resolve_selection,
 };
 pub use model::{
-    FileReplacement, InstallPlan, Operation, ShortcutKind, ShortcutRecord, UpgradeDiff, UpgradePlan,
+    FileReplacement, InstallPlan, Operation, ShortcutKind, ShortcutRecord, UpgradeDiff,
+    UpgradePlan, WindowsPath,
 };
 pub use protocol::{
     BackendEvent, BackendEvents, Progress, ProgressPhase, TaskCommand, TaskPhase, TaskResult,
@@ -48,7 +49,7 @@ pub struct FileResource {
     pub component_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema_version: u32,
@@ -111,15 +112,36 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 pub fn hash_file(path: &Path) -> Result<String> {
+    hash_file_with_buffer(path, &mut [0; 64 * 1024])
+}
+
+/// A batch can reuse one scratch buffer per worker. Only bytes read in this
+/// iteration contribute to the digest, including for empty and short files.
+pub fn hash_file_with_buffer(path: &Path, buffer: &mut [u8]) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
+    hash_reader(&mut file, buffer)
+}
+
+pub fn hash_reader(reader: &mut impl Read, buffer: &mut [u8]) -> Result<String> {
+    copy_hashed(reader, &mut std::io::sink(), buffer)
+}
+
+/// Hash the exact bytes copied. The caller owns the scratch space and flushes
+/// the output according to its durability requirements.
+pub fn copy_hashed(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    buffer: &mut [u8],
+) -> Result<String> {
+    ensure!(!buffer.is_empty(), "empty digest buffer");
     let mut hasher = Sha256::new();
-    let mut block = [0; 64 * 1024];
     loop {
-        let n = file.read(&mut block)?;
+        let n = reader.read(buffer)?;
         if n == 0 {
             break;
         }
-        hasher.update(&block[..n]);
+        writer.write_all(&buffer[..n])?;
+        hasher.update(&buffer[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -178,6 +200,9 @@ pub fn safe_id(value: &str) -> Result<()> {
 
 #[cfg(windows)]
 pub fn same_windows_name(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CompareStringOrdinal(
@@ -433,7 +458,8 @@ impl Manifest {
 pub fn assemble(runtime: &Path, backend: &Path, manifest: &Manifest, output: &Path) -> Result<()> {
     manifest.validate()?;
     let metadata = serde_json::to_vec(manifest)?;
-    let backend_length = fs::metadata(backend)?.len();
+    let mut input = File::open(backend)?;
+    let backend_length = input.metadata()?.len();
     ensure!(
         backend_length > 0
             && metadata.len() <= 32 * 1024 * 1024
@@ -449,12 +475,22 @@ pub fn assemble(runtime: &Path, backend: &Path, manifest: &Manifest, output: &Pa
         .with_context(|| format!("create new package {}", output.display()))?;
     std::io::copy(&mut File::open(runtime)?, &mut out)?;
     let start = out.stream_position()?;
-    let payload = fs::read(backend)?;
-    out.write_all(&payload)?;
+    let mut payload = DigestReader::new((&mut input).take(backend_length));
+    let mut buffer = vec![0; 128 * 1024];
+    while payload.inner.limit() > 0 {
+        let count = payload.read(&mut buffer)?;
+        ensure!(count != 0, "backend truncated while assembling");
+        out.write_all(&buffer[..count])?;
+    }
+    let digest = payload.digest;
+    ensure!(
+        input.read(&mut [0])? == 0,
+        "backend length changed while assembling"
+    );
     out.write_all(&metadata)?;
-    let digest = Sha256::digest([payload.as_slice(), metadata.as_slice()].concat());
+    let digest = digest.chain_update(&metadata).finalize();
     out.write_all(&start.to_le_bytes())?;
-    out.write_all(&(payload.len() as u64).to_le_bytes())?;
+    out.write_all(&backend_length.to_le_bytes())?;
     out.write_all(&(metadata.len() as u64).to_le_bytes())?;
     out.write_all(&digest)?;
     out.write_all(MAGIC)?;
@@ -462,7 +498,37 @@ pub fn assemble(runtime: &Path, backend: &Path, manifest: &Manifest, output: &Pa
     Ok(())
 }
 
-pub fn embedded(path: &Path) -> Result<Option<(Vec<u8>, Manifest)>> {
+struct DigestReader<R> {
+    inner: R,
+    digest: Sha256,
+}
+
+impl<R> DigestReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            digest: Sha256::new(),
+        }
+    }
+}
+
+impl<R: Read> Read for DigestReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.digest.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+struct Overlay {
+    file: File,
+    start: u64,
+    backend_len: u64,
+    metadata_len: usize,
+    expected: [u8; 32],
+}
+
+fn overlay(path: &Path) -> Result<Option<Overlay>> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     if size < TRAILER_SIZE {
@@ -554,19 +620,99 @@ pub fn embedded(path: &Path) -> Result<Option<(Vec<u8>, Manifest)>> {
             len <= 1024 * 1024 * 1024,
             "M0 package reader limited to 1 GiB"
         );
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = vec![0; len as usize];
-        file.read_exact(&mut bytes)?;
-        ensure!(
-            Sha256::digest(&bytes)[..] == footer[24..56],
-            "package integrity mismatch"
-        );
-        let manifest: Manifest = serde_json::from_slice(&bytes[backend_len as usize..])?;
-        manifest.validate()?;
-        bytes.truncate(backend_len as usize);
-        return Ok(Some((bytes, manifest)));
+        return Ok(Some(Overlay {
+            file,
+            start,
+            backend_len,
+            metadata_len: metadata_len as usize,
+            expected: footer[24..56].try_into()?,
+        }));
     }
     Ok(None)
+}
+
+impl Overlay {
+    // Private consumers only. No bytes are published or executed before the
+    // entire backend and metadata have passed the original footer check.
+    fn verify<T>(
+        &mut self,
+        consume: impl FnOnce(&mut dyn Read, u64) -> Result<T>,
+    ) -> Result<(T, Manifest)> {
+        self.file.seek(SeekFrom::Start(self.start))?;
+        let mut backend = DigestReader::new((&mut self.file).take(self.backend_len));
+        let result = consume(&mut backend, self.backend_len)?;
+        ensure!(backend.inner.limit() == 0, "truncated package backend");
+        let digest = backend.digest;
+        let mut metadata = vec![0; self.metadata_len];
+        self.file.read_exact(&mut metadata)?;
+        ensure!(
+            digest.chain_update(&metadata).finalize()[..] == self.expected,
+            "package integrity mismatch"
+        );
+        let manifest: Manifest = serde_json::from_slice(&metadata)?;
+        manifest.validate()?;
+        Ok((result, manifest))
+    }
+}
+
+pub fn embedded(path: &Path) -> Result<Option<(Vec<u8>, Manifest)>> {
+    overlay(path)?
+        .map(|mut package| {
+            package.verify(|input, length| {
+                let mut bytes = vec![0; length as usize];
+                input.read_exact(&mut bytes)?;
+                Ok(bytes)
+            })
+        })
+        .transpose()
+}
+
+fn discard_backend(input: &mut dyn Read, _: u64) -> Result<()> {
+    let mut buffer = vec![0; 128 * 1024];
+    while input.read(&mut buffer)? != 0 {}
+    Ok(())
+}
+
+/// Verify the entire package without retaining a copy of the backend.
+pub fn embedded_manifest(path: &Path) -> Result<Option<Manifest>> {
+    overlay(path)?
+        .map(|mut package| {
+            package
+                .verify(discard_backend)
+                .map(|(_, manifest)| manifest)
+        })
+        .transpose()
+}
+
+/// The caller must keep the package pinned against writes for the lifetime of this reader.
+/// Both passes use the same handle, bounded to the verified backend region.
+pub fn open_embedded(path: &Path) -> Result<Option<(std::io::Take<File>, Manifest)>> {
+    let Some(mut package) = overlay(path)? else {
+        return Ok(None);
+    };
+    let (_, manifest) = package.verify(discard_backend)?;
+    package.file.seek(SeekFrom::Start(package.start))?;
+    Ok(Some((package.file.take(package.backend_len), manifest)))
+}
+
+pub fn verify_setup(path: &Path, expected: &Manifest, backend_hash: &str) -> Result<()> {
+    let (hash, manifest) = overlay(path)?
+        .context("native setup has no embedded backend")?
+        .verify(|mut reader, _| hash_reader(&mut reader, &mut [0; 64 * 1024]))?;
+    ensure!(hash == backend_hash, "setup backend changed");
+    ensure!(&manifest == expected, "setup manifest changed");
+    Ok(())
+}
+
+pub fn verify_native_backend(path: &Path, expected: &Manifest) -> Result<()> {
+    let (_, manifest) = overlay(path)?
+        .context("native backend has no embedded payload")?
+        .verify(|reader, length| native_payload::verify_stream(reader, length, expected))?;
+    ensure!(
+        &manifest == expected,
+        "Rust worker manifest differs from the requested task"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -679,6 +825,35 @@ mod tests {
             let _ = fs::remove_dir(&self.directory);
         }
     }
+    #[test]
+    fn streamed_overlay_checks_the_whole_range_and_never_copies_metadata() {
+        let fixture = Fixture::new();
+        let payload = vec![37; 256 * 1024 + 13];
+        let path = fixture.path("package.exe");
+        let mut bytes = fixture.package(true, &payload);
+        append_mock_certificate(&mut bytes, true);
+        fs::write(&path, &bytes).unwrap();
+        let expected = manifest(&["entry.exe"]);
+        assert_eq!(embedded_manifest(&path).unwrap().unwrap(), expected);
+        verify_setup(&path, &expected, &hash_bytes(&payload)).unwrap();
+        assert!(verify_setup(&path, &expected, &hash_bytes(&[])).is_err());
+        let (mut reader, actual) = open_embedded(&path).unwrap().unwrap();
+        assert_eq!(actual, expected);
+        let mut copy = Vec::new();
+        let hash = copy_hashed(&mut reader, &mut copy, &mut [0; 1001]).unwrap();
+        assert_eq!(hash, hash_bytes(&payload));
+        assert_eq!(copy, payload);
+        drop(reader);
+        for offset in [512, 512 + payload.len() - 1, 512 + payload.len()] {
+            bytes[offset] ^= 1;
+            fs::write(&path, &bytes).unwrap();
+            assert!(embedded_manifest(&path).is_err());
+            assert!(open_embedded(&path).is_err());
+            bytes[offset] ^= 1;
+        }
+        assert!(hash_reader(&mut &payload[..], &mut []).is_err());
+    }
+
     fn security_directory(pe32_plus: bool) -> usize {
         128 + 24 + if pe32_plus { 112 } else { 96 } + 4 * 8
     }

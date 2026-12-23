@@ -433,30 +433,32 @@ impl UpgradeDiff {
         }
         let old_files: BTreeMap<_, _> = old
             .iter()
-            .map(|file| (WindowsPath(file.path.clone()), file))
+            .map(|file| (WindowsPath::new(&file.path), file))
             .collect();
         let new_files: BTreeMap<_, _> = new
             .iter()
-            .map(|file| (WindowsPath(file.path.clone()), file))
+            .map(|file| (WindowsPath::new(&file.path), file))
             .collect();
         ensure!(
             old_files.len() == old.len() && new_files.len() == new.len(),
             "duplicate Windows path in diff"
         );
-        for (files, other) in [
-            (&old_files, &new_files),
-            (&new_files, &old_files),
-            (&old_files, &old_files),
-            (&new_files, &new_files),
-        ] {
-            for path in files.keys() {
-                for (position, _) in path.0.match_indices('\\') {
-                    ensure!(
-                        !other.contains_key(&WindowsPath(path.0[..position].into())),
-                        "upgrade file/directory shape change is unsupported: {}",
-                        path.0
-                    );
+        // Each distinct directory needs one probe in each inventory. Never
+        // conflate Unicode names before the Windows ordinal comparison.
+        let mut directories = std::collections::HashSet::new();
+        for file in old.iter().chain(new) {
+            let mut path = file.path.as_str();
+            while let Some((parent, _)) = path.rsplit_once('\\') {
+                if !directories.insert(parent) {
+                    break; // Its ancestors were already checked too.
                 }
+                let key = WindowsPath::new(parent);
+                ensure!(
+                    !old_files.contains_key(&key) && !new_files.contains_key(&key),
+                    "upgrade file/directory shape change is unsupported: {}",
+                    file.path
+                );
+                path = parent;
             }
         }
         let mut diff = Self {
@@ -669,8 +671,35 @@ fn paths_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
     ancestor(left, right) || ancestor(right, left)
 }
 
-#[derive(Eq)]
-pub(crate) struct WindowsPath(pub(crate) String);
+/// An ordered key for an already validated Windows path. This does not
+/// authorize a filesystem operation or resolve dot segments or symlinks.
+#[derive(Debug, Clone, Eq)]
+pub struct WindowsPath {
+    #[cfg(windows)]
+    units: Vec<u16>,
+    #[cfg(not(windows))]
+    folded: String,
+}
+
+impl WindowsPath {
+    pub fn new(path: &str) -> Self {
+        Self {
+            #[cfg(windows)]
+            units: path
+                .encode_utf16()
+                .map(|u| {
+                    if u == u16::from(b'/') {
+                        u16::from(b'\\')
+                    } else {
+                        u
+                    }
+                })
+                .collect(),
+            #[cfg(not(windows))]
+            folded: path.replace('/', "\\").to_uppercase(),
+        }
+    }
+}
 impl PartialEq for WindowsPath {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
@@ -695,8 +724,10 @@ impl Ord for WindowsPath {
                     ignore: i32,
                 ) -> i32;
             }
-            let a: Vec<u16> = self.0.encode_utf16().collect();
-            let b: Vec<u16> = other.0.encode_utf16().collect();
+            let (a, b) = (&self.units, &other.units);
+            if a.is_empty() || b.is_empty() {
+                return a.len().cmp(&b.len());
+            }
             match unsafe {
                 CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
             } {
@@ -708,7 +739,7 @@ impl Ord for WindowsPath {
         }
         #[cfg(not(windows))]
         {
-            self.0.to_uppercase().cmp(&other.0.to_uppercase())
+            self.folded.cmp(&other.folded)
         }
     }
 }

@@ -18,16 +18,8 @@ pub fn same_path(left: &Path, right: &Path) -> bool {
 
 /// Validate the pinned worker before any process launch or installed-state mutation.
 pub fn validate_backend(backend: &PinnedFile, manifest: &Manifest) -> Result<()> {
-    let (payload, embedded_manifest) = avelin_core::embedded(backend.path())?.context(
-        "only a packaged Rust worker is supported; rebuild with the current developer kit",
-    )?;
-    avelin_core::native_payload::NativePayload::parse(&payload, &embedded_manifest)?;
-    ensure!(
-        hash_bytes(&serde_json::to_vec(&embedded_manifest)?)
-            == hash_bytes(&serde_json::to_vec(manifest)?),
-        "Rust worker manifest differs from the requested task"
-    );
-    Ok(())
+    avelin_core::verify_native_backend(backend.path(), manifest)
+        .context("only a packaged Rust worker is supported; rebuild with the current developer kit")
 }
 
 pub fn shortcut_path(

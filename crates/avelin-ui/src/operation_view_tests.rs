@@ -1,14 +1,13 @@
 //! M2 interaction tests use TestPlatform only, without shell links or native apps.
 
 use super::clipboard_view_tests::Fixture;
-use super::{
-    LaunchStatus, Locale, Operation, UiBridge, UiCommand, UiNotice, UiOptions, UiPhase, UiState,
-};
+use super::{LaunchStatus, Locale, Operation, UiBridge, UiCommand, UiNotice, UiOptions, UiPhase};
 use crate::{UiResponse, UiSnapshot};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, TestAppContext};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::Duration;
 
 pub(super) fn connected(
     cx: &mut TestAppContext,
@@ -32,24 +31,187 @@ pub(super) fn connected_on(
     Sender<UiSnapshot>,
     Sender<UiResponse>,
 ) {
-    let fixture = Fixture::on_platform(cx, options, platform);
     let (commands, command_rx) = mpsc::channel();
     let (snapshot_tx, snapshots) = mpsc::channel();
     let (response_tx, responses) = mpsc::channel();
-    fixture.update(cx, |view, _, cx| {
-        view.state = UiState::for_operation(true, view.options.operation);
-        view.bridge = Some(UiBridge {
+    let fixture = Fixture::with_bridge(
+        cx,
+        options,
+        platform,
+        Some(UiBridge {
             commands,
             snapshots,
             responses,
-        });
-        cx.notify();
-    });
-    cx.update_window(fixture.window.into(), |_, window, cx| {
-        window.render_frame(cx)
-    })
-    .unwrap();
+        }),
+    );
     (fixture, command_rx, snapshot_tx, response_tx)
+}
+
+#[gpui_kit::test]
+fn idle_views_receive_unsolicited_progress_and_close_each_channel(cx: &mut TestAppContext) {
+    for platform in [super::Platform::Windows, super::Platform::MacOS] {
+        let (fixture, _commands, snapshots, responses) =
+            connected_on(cx, UiOptions::default(), platform);
+        cx.run_until_parked();
+        snapshots
+            .send(UiSnapshot {
+                phase: UiPhase::Preparing,
+                ..Default::default()
+            })
+            .unwrap();
+        drop(responses);
+        cx.background_executor
+            .advance_clock(Duration::from_millis(199));
+        fixture.update(cx, |view, _, _| {
+            assert_eq!(view.phase(), UiPhase::Ready);
+            assert!(view.state.responses_open());
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_millis(1));
+        fixture.update(cx, |view, _, cx| {
+            assert_eq!(view.phase(), UiPhase::Preparing);
+            assert!(!view.state.responses_open());
+            assert!(!view.may_close(cx));
+        });
+        drop(snapshots);
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        fixture.update(cx, |view, _, cx| {
+            assert_eq!(view.phase(), UiPhase::Unknown);
+            assert!(view.may_close(cx));
+            assert!(view.next_poll_delay(false).is_none());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn commands_wake_idle_timer_and_bursts_preserve_first_terminal(cx: &mut TestAppContext) {
+    let (fixture, commands, snapshots, responses) = connected(cx, UiOptions::default());
+    cx.run_until_parked();
+    fixture.update(cx, |view, _, cx| {
+        view.accepted = true;
+        view.start(cx);
+    });
+    assert!(matches!(commands.try_recv(), Ok(UiCommand::Start { .. })));
+    cx.run_until_parked();
+    for completed in 1..=128 {
+        snapshots
+            .send(UiSnapshot {
+                phase: UiPhase::Installing,
+                completed,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    for phase in [UiPhase::Succeeded, UiPhase::Failed] {
+        snapshots
+            .send(UiSnapshot {
+                phase,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    drop(snapshots);
+    cx.background_executor
+        .advance_clock(Duration::from_millis(50));
+    fixture.update(cx, |view, _, _| {
+        assert_eq!(view.state.snapshot().completed, 128);
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(16));
+    fixture.update(cx, |view, _, cx| {
+        assert_eq!(view.phase(), UiPhase::Succeeded);
+        assert!(view.state.disconnected());
+        assert!(view.state.responses_open());
+        view.launch(cx);
+    });
+    assert_eq!(commands.try_recv(), Ok(UiCommand::LaunchInstalled));
+    cx.run_until_parked();
+    responses
+        .send(UiResponse::LaunchResult {
+            succeeded: true,
+            detail: String::new(),
+        })
+        .unwrap();
+    drop(responses);
+    cx.background_executor
+        .advance_clock(Duration::from_millis(50));
+    fixture.update(cx, |view, _, _| {
+        assert_eq!(view.state.launch_status(), &LaunchStatus::Succeeded);
+        assert_eq!(view.phase(), UiPhase::Succeeded);
+        assert!(view.next_poll_delay(false).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn mac_update_responses_wake_after_idle_and_drain_in_batches(cx: &mut TestAppContext) {
+    let (fixture, commands, _snapshots, responses) = connected_on(
+        cx,
+        UiOptions {
+            operation: Operation::Repair,
+            allow_updates: true,
+            ..Default::default()
+        },
+        super::Platform::MacOS,
+    );
+    cx.run_until_parked();
+    fixture.update(cx, |view, _, cx| view.update_action(false, cx));
+    assert_eq!(commands.try_recv(), Ok(UiCommand::CheckForUpdates));
+    cx.run_until_parked();
+    for _ in 0..32 {
+        responses
+            .send(UiResponse::PreflightBlocked {
+                detail: String::new(),
+            })
+            .unwrap();
+    }
+    responses
+        .send(UiResponse::UpdateStatus {
+            available_version: Some("3.0.0".into()),
+            detail: "Available".into(),
+            launched: false,
+        })
+        .unwrap();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(50));
+    fixture.update(cx, |view, _, _| {
+        assert!(view.state.update_pending().is_some())
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(16));
+    fixture.update(cx, |view, _, cx| {
+        assert_eq!(view.state.update_version(), Some("3.0.0"));
+        assert!(view.may_close(cx));
+    });
+}
+
+#[gpui_kit::test]
+fn demo_ticks_only_during_execution_and_restarts_timer_on_cancel(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_options(cx, UiOptions::default());
+    fixture.update(cx, |view, _, cx| {
+        assert!(view.poll_task.is_none());
+        view.accepted = true;
+        view.start(cx);
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(450));
+    fixture.update(cx, |view, _, _| {
+        assert_eq!(view.phase(), UiPhase::Installing)
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(400));
+    fixture.update(cx, |view, _, cx| view.cancel(cx));
+    cx.background_executor
+        .advance_clock(Duration::from_millis(449));
+    fixture.update(cx, |view, _, _| {
+        assert_eq!(view.phase(), UiPhase::Cancelling)
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(1));
+    fixture.update(cx, |view, _, _| {
+        assert_eq!(view.phase(), UiPhase::Cancelled);
+        assert!(view.next_poll_delay(false).is_none());
+    });
 }
 
 #[gpui_kit::test]

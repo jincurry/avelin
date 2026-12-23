@@ -1,5 +1,6 @@
 //! Only fixed macOS system tools are run, never the packaged executables.
 use anyhow::{Context, Result, ensure};
+use avelin_macos::plist::BundleProperties;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -105,20 +106,6 @@ pub(super) struct BundleInfo {
     pub architectures: Vec<String>,
 }
 
-fn field(plist: &Path, key: &str) -> Result<String> {
-    let bytes = run(Command::new("/usr/bin/plutil")
-        .args(["-extract", key, "raw", "-expect", "string", "-o", "-", "--"])
-        .arg(plist))
-    .with_context(|| format!("read {key} from {}", plist.display()))?;
-    let raw = std::str::from_utf8(&bytes)?;
-    let text = raw.strip_suffix('\n').unwrap_or(raw);
-    ensure!(
-        !text.trim().is_empty() && !text.contains(char::is_control),
-        "invalid {key}"
-    );
-    Ok(text.to_owned())
-}
-
 pub(super) fn inspect_bundle(bundle: &Path) -> Result<BundleInfo> {
     ensure!(
         bundle.extension().is_some_and(|ext| ext == "app")
@@ -129,19 +116,18 @@ pub(super) fn inspect_bundle(bundle: &Path) -> Result<BundleInfo> {
     let plist = contents.join("Info.plist");
     let binaries = contents.join("MacOS");
     ensure!(
-        fs::symlink_metadata(&contents)?.is_dir()
-            && fs::symlink_metadata(&binaries)?.is_dir()
-            && fs::symlink_metadata(&plist)?.is_file(),
+        fs::symlink_metadata(&contents)?.is_dir() && fs::symlink_metadata(&binaries)?.is_dir(),
         "invalid .app directory structure"
     );
+    let properties = BundleProperties::read(&plist)?;
     ensure!(
-        field(&plist, "CFBundlePackageType")? == "APPL",
+        properties.string("CFBundlePackageType")? == "APPL",
         "expected APPL bundle"
     );
-    let identifier = field(&plist, "CFBundleIdentifier")?;
-    let version = field(&plist, "CFBundleShortVersionString")?;
-    field(&plist, "CFBundleVersion")?;
-    let name = field(&plist, "CFBundleExecutable")?;
+    let identifier = properties.string("CFBundleIdentifier")?;
+    let version = properties.string("CFBundleShortVersionString")?;
+    properties.string("CFBundleVersion")?;
+    let name = properties.string("CFBundleExecutable")?;
     ensure!(
         !name.contains(['/', '\\', ':']) && name != "." && name != "..",
         "CFBundleExecutable must name a file inside Contents/MacOS"

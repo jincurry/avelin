@@ -1,5 +1,6 @@
 //! Bundle-based deployment for the current macOS user.
 pub mod engine;
+pub mod plist;
 mod tree;
 pub mod update;
 pub use tree::{copy_bundle, tree_hash};
@@ -177,11 +178,12 @@ impl Package {
             "invalid resource directory"
         );
         for b in &self.manifest.bundles {
+            let container = self.root.join(&b.id);
             ensure!(
-                fs::symlink_metadata(self.root.join(&b.id))?.is_dir(),
+                fs::symlink_metadata(&container)?.is_dir(),
                 "invalid bundle container"
             );
-            let (digest, size) = tree_hash(&self.source(&b.id))?;
+            let (digest, size) = tree_hash(&container.join(&b.name))?;
             ensure!(
                 digest == b.sha256 && size == b.size,
                 "{} failed package verification",

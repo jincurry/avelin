@@ -18,11 +18,7 @@ impl InstallerView {
         } else {
             UiCommand::CheckForUpdates
         };
-        if self
-            .bridge
-            .as_ref()
-            .is_none_or(|bridge| bridge.commands.send(command).is_err())
-        {
+        if !self.dispatch(command, cx) {
             self.state.close_responses();
         }
         cx.notify();

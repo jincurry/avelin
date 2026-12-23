@@ -1,9 +1,11 @@
 use crate::{
-    EngineObserver, EngineOutcome, EngineRequest, owned_files as owned,
+    EngineObserver, EngineOutcome, EngineRequest, Payload, owned_files as owned,
     system::{self, Registration},
 };
 use anyhow::{Context, Result, bail, ensure};
-use avelin_core::{Manifest, Operation, RECEIPT_NAME, Receipt, ShortcutKind, hash_bytes};
+use avelin_core::{
+    Manifest, Operation, RECEIPT_NAME, Receipt, ShortcutKind, WindowsPath, hash_bytes,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,64 +18,17 @@ pub(crate) const MARKER: &str = ".avelin/upgrade-state.json";
 pub(crate) fn text(path: &Path) -> Result<&str> {
     path.to_str().context("deployment path is not Unicode")
 }
-#[derive(Debug, Clone)]
-pub(crate) struct WindowsPath(Vec<u16>);
-impl Ord for WindowsPath {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn CompareStringOrdinal(
-                a: *const u16,
-                alen: i32,
-                b: *const u16,
-                blen: i32,
-                ignore: i32,
-            ) -> i32;
-        }
-        let compared = unsafe {
-            CompareStringOrdinal(
-                self.0.as_ptr(),
-                self.0.len() as i32,
-                other.0.as_ptr(),
-                other.0.len() as i32,
-                1,
-            )
-        };
-        match compared {
-            1 => std::cmp::Ordering::Less,
-            2 => std::cmp::Ordering::Equal,
-            3 => std::cmp::Ordering::Greater,
-            _ => panic!("Windows ordinal comparison failed for valid bounded paths"),
-        }
-    }
-}
-impl PartialOrd for WindowsPath {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl PartialEq for WindowsPath {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
-    }
-}
-impl Eq for WindowsPath {}
 pub(crate) fn key(path: &Path) -> WindowsPath {
-    WindowsPath(
-        path.to_string_lossy()
-            .replace('/', "\\")
-            .encode_utf16()
-            .collect(),
-    )
+    WindowsPath::new(&path.to_string_lossy())
 }
 pub(crate) fn inside(path: &Path, parent: &Path) -> bool {
-    let path: Vec<_> = path.components().collect();
-    let parent: Vec<_> = parent.components().collect();
-    path.len() >= parent.len()
-        && path
-            .iter()
-            .zip(parent.iter())
-            .all(|(a, b)| key(Path::new(a.as_os_str())) == key(Path::new(b.as_os_str())))
+    let mut path = path.components();
+    parent.components().all(|b| {
+        path.next().is_some_and(|a| {
+            a.as_os_str() == b.as_os_str()
+                || key(Path::new(a.as_os_str())) == key(Path::new(b.as_os_str()))
+        })
+    })
 }
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
     owned::read_bytes(text(path)?, 32 * 1024 * 1024)
@@ -88,6 +43,55 @@ pub(crate) fn confirm(path: &Path, expected: &str) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+// Read-only verification at a transaction barrier. Keep mutations and the
+// durable journal strictly ordered. In large packages the uninstaller and
+// application data are comparable in size, so verify them concurrently.
+fn confirm_batch<'a>(items: impl Iterator<Item = (&'a Path, &'a Resource)>) -> Result<()> {
+    let items: Vec<_> = items.collect();
+    let total = items
+        .iter()
+        .fold(0u64, |sum, (_, r)| sum.saturating_add(r.size));
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+        .min(items.len());
+    if workers < 2 || (total < 32 * 1024 * 1024 && items.len() < 128) {
+        for (path, resource) in items {
+            confirm(path, &resource.sha256)?;
+        }
+        return Ok(());
+    }
+    // Assign the largest files first, balancing counts for small entries.
+    let mut batches = vec![(0_u64, Vec::new()); workers];
+    let mut sorted = items;
+    sorted.sort_unstable_by_key(|(_, r)| std::cmp::Reverse(r.size));
+    for (path, resource) in sorted {
+        let (load, batch) = batches.iter_mut().min_by_key(|(load, _)| *load).unwrap();
+        *load = load.saturating_add(resource.size.max(4096));
+        batch.push((path, resource));
+    }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (_, batch) in batches {
+            handles.push(std::thread::Builder::new().spawn_scoped(
+                scope,
+                move || -> Result<()> {
+                    for (path, resource) in batch {
+                        confirm(path, &resource.sha256)?;
+                    }
+                    Ok(())
+                },
+            )?);
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("verification thread panicked"))??;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,22 +287,33 @@ fn validate_request(request: &EngineRequest<'_>) -> Result<()> {
         );
     }
     if plan.operation != Operation::Uninstall {
-        let payload = request.payload.context("install requires native payload")?;
-        ensure!(
-            payload.files.len() == request.manifest.files.len(),
-            "native file count mismatch"
-        );
-        ensure!(
-            request.manifest.runtime_sha256.as_deref()
-                == Some(hash_bytes(payload.runtime).as_str()),
-            "native runtime digest mismatch"
-        );
-        for (bytes, file) in payload.files.iter().zip(&request.manifest.files) {
-            ensure!(
-                bytes.len() as u64 == file.size && hash_bytes(bytes) == file.sha256,
-                "native file integrity mismatch: {}",
-                file.path
-            );
+        match request.payload.context("install requires native payload")? {
+            Payload::Indexed(archive) => {
+                // The archive is constructible only through full package, runtime
+                // and per-entry verification, including deselected components.
+                ensure!(
+                    archive.manifest() == request.manifest,
+                    "native payload manifest mismatch"
+                );
+            }
+            Payload::Memory(payload) => {
+                ensure!(
+                    payload.files.len() == request.manifest.files.len(),
+                    "native file count mismatch"
+                );
+                ensure!(
+                    request.manifest.runtime_sha256.as_deref()
+                        == Some(hash_bytes(payload.runtime).as_str()),
+                    "native runtime digest mismatch"
+                );
+                for (bytes, file) in payload.files.iter().zip(&request.manifest.files) {
+                    ensure!(
+                        bytes.len() as u64 == file.size && hash_bytes(bytes) == file.sha256,
+                        "native file integrity mismatch: {}",
+                        file.path
+                    );
+                }
+            }
         }
     }
     let mut seen = BTreeSet::new();
@@ -349,7 +364,11 @@ fn check_transaction_space(request: &EngineRequest<'_>, backup: &[Resource]) -> 
         0
     } else {
         let payload = request.payload.context("space estimate requires payload")?;
-        let base = add(request.plan.payload_bytes, payload.runtime.len() as u64)?;
+        let runtime_length = match payload {
+            Payload::Memory(data) => data.runtime.len() as u64,
+            Payload::Indexed(archive) => archive.runtime_length(),
+        };
+        let base = add(request.plan.payload_bytes, runtime_length)?;
         let base = add(base, fs::metadata(request.worker_exe)?.len())?;
         let base = add(
             base,
@@ -694,10 +713,9 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
                 ".avelin/avelin-app.exe",
                 ".avelin/manifest.json",
             ] {
+                let required = key(&root.join(relative));
                 ensure!(
-                    backup_resources
-                        .iter()
-                        .any(|v| key(&v.path) == key(&root.join(relative))),
+                    backup_resources.iter().any(|v| key(&v.path) == required),
                     "uninstall internal component is missing or changed"
                 );
             }
@@ -755,15 +773,73 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
         );
     }
     let mut stage = Vec::new();
-    let selected_paths: BTreeSet<_> = request
-        .receipt
-        .files
-        .iter()
-        .map(|f| key(Path::new(&f.path)))
-        .collect();
     let mut shortcut_evidence = String::from("[shortcuts]\r\n");
     if request.plan.operation != Operation::Uninstall {
+        let selected_paths: BTreeSet<_> = request
+            .receipt
+            .files
+            .iter()
+            .map(|f| WindowsPath::new(&f.path))
+            .collect();
         let payload = request.payload.context("native payload missing")?;
+        let modifying = request.plan.operation == Operation::Modify;
+        let mut buffer = vec![0; 128 * 1024];
+        let mut stage_entry =
+            |index: Option<usize>, name: &str, path: PathBuf, expected: &str| -> Result<()> {
+                let source = stage_dir.join(name);
+                let (sha256, size) = match payload {
+                    Payload::Memory(data) => {
+                        let bytes = index.map_or(data.runtime, |i| data.files[i]);
+                        (
+                            owned::write_new_bytes(text(&source)?, bytes)?,
+                            bytes.len() as u64,
+                        )
+                    }
+                    Payload::Indexed(archive) => {
+                        let size = index
+                            .map_or(archive.runtime_length(), |i| request.manifest.files[i].size);
+                        let hash = archive.with_entry(index, |reader| {
+                            owned::write_new_entry(text(&source)?, reader, expected, &mut buffer)
+                        })?;
+                        (hash, size)
+                    }
+                };
+                stage.push(Staged {
+                    source,
+                    resource: Resource { path, sha256, size },
+                });
+                Ok(())
+            };
+        for (index, file) in request.manifest.files.iter().enumerate() {
+            let path_key = WindowsPath::new(&file.path);
+            if !selected_paths.contains(&path_key)
+                || (modifying && modify_old_paths.contains(&path_key))
+            {
+                continue;
+            }
+            if observer.checkpoint()? {
+                return Err(Cancelled.into());
+            }
+            stage_entry(
+                Some(index),
+                &format!("payload-{index:06}"),
+                root.join(&file.path),
+                &file.sha256,
+            )?;
+            observer.progress("preparing", 0, request.plan.payload_file_count)?;
+        }
+        if !modifying {
+            stage_entry(
+                None,
+                "runtime.exe",
+                root.join(".avelin/avelin-app.exe"),
+                request
+                    .manifest
+                    .runtime_sha256
+                    .as_deref()
+                    .context("missing runtime digest")?,
+            )?;
+        }
         let mut add = |name: &str, path: PathBuf, bytes: &[u8]| -> Result<String> {
             let source = stage_dir.join(name);
             let sha256 = owned::write_new_bytes(text(&source)?, bytes)?;
@@ -777,42 +853,23 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
             });
             Ok(sha256)
         };
-        for (index, (bytes, file)) in payload
-            .files
-            .iter()
-            .zip(&request.manifest.files)
-            .enumerate()
-        {
-            if !selected_paths.contains(&key(Path::new(&file.path)))
-                || (request.plan.operation == Operation::Modify
-                    && modify_old_paths.contains(&key(Path::new(&file.path))))
-            {
-                continue;
-            }
-            if observer.checkpoint()? {
-                return Err(Cancelled.into());
-            }
-            add(&format!("payload-{index:06}"), root.join(&file.path), bytes)?;
-            observer.progress("preparing", 0, request.plan.payload_file_count)?;
+        if !modifying {
+            add(
+                "manifest.json",
+                root.join(".avelin/manifest.json"),
+                &serde_json::to_vec_pretty(request.manifest)?,
+            )?;
         }
-        add(
-            "runtime.exe",
-            root.join(".avelin/avelin-app.exe"),
-            payload.runtime,
-        )?;
-        add(
-            "manifest.json",
-            root.join(".avelin/manifest.json"),
-            &serde_json::to_vec_pretty(request.manifest)?,
-        )?;
         // Keep the exact verified worker, including its embedded manifest and payload.
         let worker_hash = digest(request.worker_exe)?;
         let worker_source = stage_dir.join("uninstall.exe");
-        owned::publish(
-            text(request.worker_exe)?,
-            text(&worker_source)?,
-            &worker_hash,
-        )?;
+        if !modifying {
+            owned::publish(
+                text(request.worker_exe)?,
+                text(&worker_source)?,
+                &worker_hash,
+            )?;
+        }
         let mut receipt = request.receipt.clone();
         receipt.uninstaller_sha256 = Some(worker_hash.clone());
         receipt.shortcuts.clear();
@@ -837,11 +894,20 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
             } else {
                 system::shortcut_bytes(Path::new(&shortcut.target), root)?
             };
-            let hash = add(
-                &format!("{name}.lnk"),
-                PathBuf::from(&shortcut.path),
-                &bytes,
-            )?;
+            let hash = if modifying {
+                let hash = hash_bytes(&bytes);
+                ensure!(
+                    original.is_some_and(|v| v.sha256 == hash),
+                    "shortcut changed before component modification"
+                );
+                hash
+            } else {
+                add(
+                    &format!("{name}.lnk"),
+                    PathBuf::from(&shortcut.path),
+                    &bytes,
+                )?
+            };
             shortcut_evidence.push_str(&format!("{name}_sha256={hash}\r\n"));
             let mut record = shortcut.clone();
             record.sha256 = if request.plan.operation == Operation::Repair
@@ -861,29 +927,19 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
             root.join(RECEIPT_NAME),
             &serde_json::to_vec_pretty(&receipt)?,
         )?;
-        // Keep receipt last: it commits the complete payload and resources.
-        let receipt = stage.pop().context("staged receipt missing")?;
-        stage.push(Staged {
-            resource: Resource {
-                path: root.join("uninstall.exe"),
-                sha256: worker_hash,
-                size: fs::metadata(&worker_source)?.len(),
-            },
-            source: worker_source,
-        });
-        stage.push(receipt);
-    }
-    if request.plan.operation == Operation::Modify {
-        let payload_paths: BTreeSet<_> = request
-            .receipt
-            .files
-            .iter()
-            .map(|f| key(&root.join(&f.path)))
-            .collect();
-        stage.retain(|item| {
-            item.resource.path == root.join(RECEIPT_NAME)
-                || payload_paths.contains(&key(&item.resource.path))
-        });
+        if !modifying {
+            // Keep receipt last: it commits the complete payload and resources.
+            let receipt = stage.pop().context("staged receipt missing")?;
+            stage.push(Staged {
+                resource: Resource {
+                    path: root.join("uninstall.exe"),
+                    sha256: worker_hash,
+                    size: fs::metadata(&worker_source)?.len(),
+                },
+                source: worker_source,
+            });
+            stage.push(receipt);
+        }
     }
     let mut repair_preserved = Vec::new();
     if request.plan.operation == Operation::Repair {
@@ -942,13 +998,21 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
             resource: item,
         });
     }
-    for item in &backup {
-        confirm(&item.resource.path, &item.resource.sha256)?;
-        confirm(&item.source, &item.resource.sha256)?;
-    }
-    for item in &stage {
-        confirm(&item.source, &item.resource.sha256)?;
-    }
+    confirm_batch(
+        backup
+            .iter()
+            .flat_map(|item| {
+                [
+                    (item.resource.path.as_path(), &item.resource),
+                    (item.source.as_path(), &item.resource),
+                ]
+            })
+            .chain(
+                stage
+                    .iter()
+                    .map(|item| (item.source.as_path(), &item.resource)),
+            ),
+    )?;
     Ok(Prepared {
         stage,
         backup,
@@ -962,27 +1026,10 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
     })
 }
 
-struct Journal {
-    path: PathBuf,
-    task: String,
-}
-impl Journal {
-    fn record(&self, event: &str, path: &Path, sha256: &str, result: &str) -> Result<()> {
-        owned::append_upgrade_journal(
-            text(&self.path)?,
-            &self.task,
-            event,
-            text(path)?,
-            sha256,
-            result,
-        )
-    }
-}
-
 struct Transaction<'a> {
     request: &'a EngineRequest<'a>,
     prepared: Prepared,
-    journal: Journal,
+    journal: owned::Journal,
     created: Vec<Resource>,
     removed: Vec<usize>,
     directories: Vec<PathBuf>,
@@ -1157,9 +1204,10 @@ impl Transaction<'_> {
             current = total;
             observer.progress("running", current, total)?;
         }
+        let receipt_path = self.request.plan.install_dir.join(RECEIPT_NAME);
         for index in 0..self.prepared.stage.len() {
             let destination = self.prepared.stage[index].resource.path.clone();
-            if destination == self.request.plan.install_dir.join(RECEIPT_NAME) {
+            if destination == receipt_path {
                 continue;
             }
             self.directory(destination.parent().context("destination parent")?)?;
@@ -1219,17 +1267,19 @@ impl Transaction<'_> {
             "verified",
         )?;
         self.fault("after-registration")?;
-        for item in &self.created {
-            confirm(&item.path, &item.sha256)?;
-        }
-        for item in &self.prepared.preserved {
-            confirm(&item.path, &item.sha256)?;
-        }
-        let created_paths: BTreeSet<_> = self.created.iter().map(|v| key(&v.path)).collect();
-        for index in &self.removed {
-            let path = &self.prepared.backup[*index].resource.path;
-            if !created_paths.contains(&key(path)) {
-                ensure!(!path.try_exists()?, "retired resource reappeared");
+        confirm_batch(
+            self.created
+                .iter()
+                .chain(&self.prepared.preserved)
+                .map(|item| (item.path.as_path(), item)),
+        )?;
+        if !self.removed.is_empty() {
+            let created_paths: BTreeSet<_> = self.created.iter().map(|v| key(&v.path)).collect();
+            for index in &self.removed {
+                let path = &self.prepared.backup[*index].resource.path;
+                if !created_paths.contains(&key(path)) {
+                    ensure!(!path.try_exists()?, "retired resource reappeared");
+                }
             }
         }
         if self.request.plan.operation != Operation::Uninstall {
@@ -1249,7 +1299,7 @@ impl Transaction<'_> {
                 .prepared
                 .stage
                 .iter()
-                .find(|v| v.resource.path == self.request.plan.install_dir.join(RECEIPT_NAME))
+                .find(|v| v.resource.path == receipt_path)
             {
                 self.journal.record(
                     "publish_intent",
@@ -1515,17 +1565,18 @@ pub(super) fn execute(
         }
         Err(error) => return Err(error),
     };
-    let journal = Journal {
-        path: request
-            .session_dir
-            .join(if request.plan.operation == Operation::Upgrade {
-                "upgrade-journal.jsonl"
-            } else {
-                "engine-journal.jsonl"
-            }),
-        task: request.plan.task_id.clone(),
-    };
-    journal.record("begin", &request.plan.install_dir, "", "prepared")?;
+    let journal_path = request
+        .session_dir
+        .join(if request.plan.operation == Operation::Upgrade {
+            "upgrade-journal.jsonl"
+        } else {
+            "engine-journal.jsonl"
+        });
+    let journal = owned::Journal::begin(
+        text(&journal_path)?,
+        &request.plan.task_id,
+        &request.plan.install_dir,
+    )?;
     // Persist the full compensation map before the first installation mutation.
     let recovery = crate::recovery::make_record(
         &request,
@@ -1803,7 +1854,7 @@ mod tests {
                 receipt: &self.receipt,
                 session_dir: session,
                 worker_exe: &self.worker,
-                payload: Some(payload),
+                payload: Some(Payload::Memory(payload)),
                 shortcuts: vec![],
                 fault_after_files: None,
                 cancel_after_files: None,

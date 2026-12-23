@@ -188,13 +188,16 @@ pub fn download_cancel(
 pub fn release_for_setup(setup: &Path, setup_url: &str, channel: &str) -> Result<UpdateRelease> {
     let setup = std::path::absolute(setup)?;
     let _directories = pin_directories(setup.parent().context("Setup has no parent")?)?;
-    let file = open_pinned(&setup)?;
+    let mut file = open_pinned(&setup)?;
     let size = file.metadata()?.len();
     ensure!(
         size > 0 && size <= MAX_SETUP_BYTES,
         "Setup exceeds supported update size"
     );
-    let (_, manifest) = crate::embedded(&setup)?.context("Setup has no embedded Avelin package")?;
+    verify_windows_header(&mut file, size)?;
+    file.seek(SeekFrom::Start(0))?;
+    let manifest =
+        crate::embedded_manifest(&setup)?.context("Setup has no embedded Avelin package")?;
     let release = UpdateRelease {
         schema_version: 1,
         app_id: manifest.app_id,
@@ -203,9 +206,13 @@ pub fn release_for_setup(setup: &Path, setup_url: &str, channel: &str) -> Result
         platform: "windows-x64".into(),
         setup_url: setup_url.to_owned(),
         size,
-        sha256: crate::hash_file(&setup)?,
+        sha256: crate::hash_reader(&mut file, &mut [0; 64 * 1024])?,
     };
     release.validate()?;
+    // On Windows the pinned file denies writes and replacements. The feed
+    // fields above come directly from that file, including the checked overlay.
+    // Hosts without Windows sharing semantics retain the independent recheck.
+    #[cfg(not(windows))]
     verify_setup(&setup, &file, &release)?;
     Ok(release)
 }
@@ -319,6 +326,17 @@ fn verify_setup(path: &Path, file: &File, release: &UpdateRelease) -> Result<cra
         hex::encode(digest.finalize()).eq_ignore_ascii_case(&release.sha256),
         "update file changed after download"
     );
+    verify_windows_header(&mut reader, release.size)?;
+    let manifest =
+        crate::embedded_manifest(path)?.context("update has no embedded Avelin package")?;
+    ensure!(
+        manifest.app_id == release.app_id && manifest.app_version == release.version,
+        "downloaded Setup product/version differs from update feed"
+    );
+    Ok(manifest)
+}
+
+fn verify_windows_header(reader: &mut File, size: u64) -> Result<()> {
     reader.seek(SeekFrom::Start(0))?;
     let mut dos = [0u8; 64];
     reader
@@ -326,10 +344,7 @@ fn verify_setup(path: &Path, file: &File, release: &UpdateRelease) -> Result<cra
         .context("update is not a Windows Setup")?;
     ensure!(&dos[..2] == b"MZ", "update is not a Windows executable");
     let pe = u32::from_le_bytes(dos[60..64].try_into()?) as u64;
-    ensure!(
-        pe >= 64 && pe + 26 <= release.size,
-        "invalid update PE header"
-    );
+    ensure!(pe >= 64 && pe + 26 <= size, "invalid update PE header");
     reader.seek(SeekFrom::Start(pe))?;
     let mut header = [0u8; 26];
     reader.read_exact(&mut header)?;
@@ -341,12 +356,7 @@ fn verify_setup(path: &Path, file: &File, release: &UpdateRelease) -> Result<cra
         u16::from_le_bytes(header[24..26].try_into()?) == 0x20b,
         "update is not a PE32+ executable"
     );
-    let (_, manifest) = crate::embedded(path)?.context("update has no embedded Avelin package")?;
-    ensure!(
-        manifest.app_id == release.app_id && manifest.app_version == release.version,
-        "downloaded Setup product/version differs from update feed"
-    );
-    Ok(manifest)
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use avelin_core::{
     CONFIG_SCHEMA_VERSION, ComponentDefinition, FileResource, MANIFEST_SCHEMA_VERSION, Manifest,
-    SCHEMA_VERSION, hash_file, reject_reparse, relative_path, same_windows_name,
+    SCHEMA_VERSION, WindowsPath, hash_reader, reject_reparse, relative_path,
 };
 use serde::Deserialize;
 use std::{
@@ -57,7 +57,13 @@ fn assign_components(
     let mut ids = std::collections::BTreeSet::new();
     // Rules are compared independently of inventory: an overlapping directory
     // cannot become valid merely because its overlapping subtree is empty today.
-    let mut rules: Vec<(String, bool)> = Vec::new();
+    struct Rule {
+        path: String,
+        directory: bool,
+        owner: usize,
+        matched: bool,
+    }
+    let mut rules = std::collections::BTreeMap::new();
     for component in config {
         let definition = ComponentDefinition {
             default_selected: component.default_selected.unwrap_or(component.id == "core"),
@@ -86,47 +92,55 @@ fn assign_components(
             };
             let path =
                 relative_path(value).with_context(|| format!("invalid component path: {raw}"))?;
-            let contains = |parent: &str, child: &str| {
-                child.rsplit_once('\\').is_some()
-                    && child
-                        .match_indices('\\')
-                        .any(|(i, _)| same_windows_name(parent, &child[..i]))
+            let key = WindowsPath::new(&path);
+            let rule = Rule {
+                path,
+                directory,
+                owner: definitions.len(),
+                matched: false,
             };
-            for (previous, previous_directory) in &rules {
-                ensure!(
-                    !same_windows_name(previous, &path)
-                        && !(*previous_directory && contains(previous, &path))
-                        && !(directory && contains(&path, previous)),
-                    "overlapping component path rules: {previous} / {raw}"
-                );
-            }
-            let mut count = 0;
-            for file in files.iter_mut() {
-                if (!directory && same_windows_name(&path, &file.path))
-                    || (directory && contains(&path, &file.path))
-                {
-                    ensure!(
-                        file.component_id.is_none(),
-                        "file belongs to multiple components: {}",
-                        file.path
-                    );
-                    file.component_id = Some(definition.id.clone());
-                    count += 1;
-                }
-            }
             ensure!(
-                count > 0,
-                "component path is missing or contains no files: {raw}"
+                rules.insert(key, rule).is_none(),
+                "overlapping component path rules: {raw}"
             );
-            rules.push((path, directory));
         }
         definitions.push(definition);
     }
+    for rule in rules.values() {
+        for (i, _) in rule.path.match_indices('\\') {
+            let ancestor = WindowsPath::new(&rule.path[..i]);
+            ensure!(
+                !rules.get(&ancestor).is_some_and(|r| r.directory),
+                "overlapping component path rules: {}",
+                rule.path
+            );
+        }
+    }
     for file in files {
+        let mut path = file.path.as_str();
+        let mut directory = false;
+        loop {
+            if let Some(rule) = rules.get_mut(&WindowsPath::new(path)) {
+                ensure!(
+                    rule.directory == directory,
+                    "wrong component path type: {path}"
+                );
+                rule.matched = true;
+                file.component_id = Some(definitions[rule.owner].id.clone());
+                break;
+            }
+            path = path
+                .rsplit_once('\\')
+                .with_context(|| format!("payload file has no component owner: {}", file.path))?
+                .0;
+            directory = true;
+        }
+    }
+    for rule in rules.values() {
         ensure!(
-            file.component_id.is_some(),
-            "payload file has no component owner: {}",
-            file.path
+            rule.matched,
+            "component path is missing or contains no files: {}",
+            rule.path
         );
     }
     Ok(definitions)
@@ -159,11 +173,13 @@ struct Install {
 fn inventory(base: &Path, at: &Path, files: &mut Vec<FileResource>) -> Result<()> {
     reject_reparse(at)?;
     for entry in fs::read_dir(at)? {
-        let path = entry?.path();
-        reject_reparse(&path)?;
-        if path.is_dir() {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             inventory(base, &path, files)?;
-        } else if path.is_file() {
+        } else if kind.is_file() {
+            ensure!(files.len() < 50_000, "too many payload files");
             let rel = relative_path(
                 path.strip_prefix(base)?
                     .to_str()
@@ -171,8 +187,8 @@ fn inventory(base: &Path, at: &Path, files: &mut Vec<FileResource>) -> Result<()
             )?;
             files.push(FileResource {
                 path: rel,
-                size: fs::metadata(&path)?.len(),
-                sha256: hash_file(&path)?,
+                size: 0,
+                sha256: String::new(),
                 component_id: None,
             });
         } else {
@@ -180,6 +196,50 @@ fn inventory(base: &Path, at: &Path, files: &mut Vec<FileResource>) -> Result<()
         }
     }
     Ok(())
+}
+
+fn hash_batch(base: &Path, files: &mut [FileResource]) -> Result<()> {
+    let mut buffer = vec![0; 128 * 1024];
+    for item in files {
+        let mut path = base.to_path_buf();
+        path.extend(item.path.split('\\'));
+        reject_reparse(&path)?;
+        let mut file = fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file(),
+            "unsupported payload entry: {}",
+            path.display()
+        );
+        item.size = metadata.len();
+        item.sha256 = hash_reader(&mut file, &mut buffer)?;
+    }
+    Ok(())
+}
+
+fn hash_inventory(base: &Path, files: &mut [FileResource]) -> Result<()> {
+    // Bounded independent slices keep both output and error order deterministic.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(files.len().div_ceil(64));
+    if workers <= 1 {
+        return hash_batch(base, files);
+    }
+    let batch_size = files.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let tasks = files
+            .chunks_mut(batch_size)
+            .map(|chunk| {
+                std::thread::Builder::new().spawn_scoped(scope, move || hash_batch(base, chunk))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for task in tasks {
+            task.join()
+                .map_err(|_| anyhow::anyhow!("payload inventory thread panicked"))??;
+        }
+        Ok(())
+    })
 }
 pub fn load(config_path: &Path) -> Result<(PathBuf, Manifest)> {
     let config_path = std::path::absolute(config_path).context("resolve configuration path")?;
@@ -228,8 +288,9 @@ pub(crate) fn load_text(config_directory: &Path, text: &str) -> Result<(PathBuf,
         .with_context(|| format!("read payload directory {}", source.display()))?;
     let mut files = Vec::new();
     inventory(&source, &source, &mut files)?;
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let components = assign_components(cfg.components, &mut files)?;
+    hash_inventory(&source, &mut files)?;
     let manifest = Manifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         install_scope: cfg.install.scope,
@@ -319,6 +380,49 @@ paths = [{paths}]
             group("extra", false, "\"extra/\""),
             group("tools", false, "\"tools/cli.exe\"")
         )
+    }
+
+    #[test]
+    fn batched_inventory_preserves_order_sizes_and_digests() {
+        let f = Fixture::new();
+        let base = f.0.join("payload");
+        let mut files: Vec<_> = (0..137)
+            .map(|n| FileResource {
+                path: if n % 2 == 0 {
+                    "app.exe"
+                } else {
+                    r"extra\data.bin"
+                }
+                .into(),
+                size: 0,
+                sha256: String::new(),
+                component_id: None,
+            })
+            .collect();
+        fs::write(base.join("extra/data.bin"), []).unwrap();
+        let mut expected = files.clone();
+        hash_batch(&base, &mut expected).unwrap();
+        hash_inventory(&base, &mut files).unwrap();
+        assert_eq!(files, expected);
+        assert_eq!(files[1].sha256, avelin_core::hash_bytes(&[]));
+        assert_eq!(files[0].sha256, avelin_core::hash_bytes(b"fixture data"));
+    }
+
+    #[test]
+    fn rule_index_rejects_overlaps_in_both_orders_and_matches_by_segment() {
+        let f = Fixture::new();
+        for paths in [
+            r#""app.exe", "tools/", "EXTRA/", "extra/nested/""#,
+            r#""app.exe", "tools/", "extra/nested/", "EXTRA/""#,
+            r#""app.exe", "tools/", "extra/", "EXTRA""#,
+        ] {
+            let error = f
+                .load(&format!("{HEADER}{}", group("core", true, paths)))
+                .unwrap_err();
+            assert!(error.to_string().contains("overlapping"), "{error}");
+        }
+        let valid = group("core", true, r#""APP.EXE", "TOOLS/cli.exe", "Extra/""#);
+        assert_eq!(f.load(&format!("{HEADER}{valid}")).unwrap().files.len(), 3);
     }
 
     #[test]

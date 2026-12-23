@@ -252,7 +252,21 @@ function WaitPause([object]$Running, [string]$Point) {
 }
 function Journal([string]$Session) {
     $path = Join-Path $Session 'upgrade-journal.jsonl'
-    if (Test-Path -LiteralPath $path) { @([IO.File]::ReadAllLines($path, $script:Utf8) | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json }) }
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    # The worker keeps its writer pinned. The probe only reads flushed rows at a pause.
+    $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $reader = [IO.StreamReader]::new($stream, $script:Utf8)
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if ($line) { $line | ConvertFrom-Json }
+            }
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
 }
 function AssertPaused([object]$Evidence, [string]$Point, [object]$Baseline) {
     $journal = @(Journal $Evidence.Session)

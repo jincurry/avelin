@@ -407,29 +407,47 @@ impl PinnedFile {
     }
 
     pub fn read_bytes(&self) -> Result<Vec<u8>> {
+        self.with_reader(|file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    fn with_reader<T>(&self, consume: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
         let mut file = self
             .file
             .lock()
             .map_err(|_| anyhow::anyhow!("execution file lock poisoned"))?;
         file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        let read = file.read_to_end(&mut bytes);
+        let read = consume(&mut file);
         // All reads (including hashes/copies) use this handle. Rewind even when
         // the read fails so a later caller never inherits a partial cursor.
         let rewind = file.seek(SeekFrom::Start(0));
-        read.context("read pinned execution file")?;
+        let result = read.context("read pinned execution file")?;
         rewind.context("rewind pinned execution file")?;
-        Ok(bytes)
+        Ok(result)
     }
 
     pub fn sha256(&self) -> Result<String> {
-        Ok(hash_bytes(&self.read_bytes()?))
+        self.with_reader(|file| avelin_core::hash_reader(file, &mut [0; 64 * 1024]))
     }
 }
 
 /// New files only. Verification happens after reopening the exclusive writer as
 /// a pinned reader; a replacement in that transition cannot bypass the hash.
 pub fn create_file(directory: &PinnedDirectory, name: &str, bytes: &[u8]) -> Result<PinnedFile> {
+    create_with(directory, name, |file| {
+        file.write_all(bytes)?;
+        Ok(hash_bytes(bytes))
+    })
+}
+
+fn create_with(
+    directory: &PinnedDirectory,
+    name: &str,
+    write: impl FnOnce(&mut File) -> Result<String>,
+) -> Result<PinnedFile> {
     checked_name(name)?;
     let path = checked_path(&directory.path().join(name))?;
     let mut file = OpenOptions::new()
@@ -440,12 +458,12 @@ pub fn create_file(directory: &PinnedDirectory, name: &str, bytes: &[u8]) -> Res
         .open(&path)
         .with_context(|| format!("create new execution file {}", path.display()))?;
     ensure_regular_file(&file)?;
-    file.write_all(bytes)?;
+    let expected = write(&mut file)?;
     file.sync_all()?;
     drop(file);
     let pinned = PinnedFile::open(&path)?;
     ensure!(
-        pinned.sha256()? == hash_bytes(bytes),
+        pinned.sha256()? == expected,
         "created execution file hash mismatch"
     );
     Ok(pinned)
@@ -457,7 +475,17 @@ pub fn copy_file(
     name: &str,
     source: &PinnedFile,
 ) -> Result<PinnedFile> {
-    create_file(directory, name, &source.read_bytes()?)
+    source.with_reader(|reader| copy_reader(directory, name, reader))
+}
+
+pub fn copy_reader(
+    directory: &PinnedDirectory,
+    name: &str,
+    reader: &mut impl Read,
+) -> Result<PinnedFile> {
+    create_with(directory, name, |file| {
+        avelin_core::copy_hashed(reader, file, &mut [0; 64 * 1024])
+    })
 }
 
 /// Constrain subsequent default dynamic DLL loads to the executable directory

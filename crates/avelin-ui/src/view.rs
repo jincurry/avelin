@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -536,7 +537,8 @@ struct InstallerView {
     migration_confirmed: bool,
     state: UiState,
     bridge: Option<UiBridge>,
-    last_demo_step: Instant,
+    poll_task: Option<Task<()>>,
+    component_labels: OnceCell<components_view::ComponentLabels>,
     status_note: Option<UiNotice>,
     local_error: Option<&'static str>,
     render_reported: bool,
@@ -588,23 +590,12 @@ impl InstallerView {
         } else {
             focus_handle.focus(window, cx);
         }
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
-                if this.update(cx, |view, cx| view.poll(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
         let demo = bridge.is_none();
         let brand = BrandPalette::new(&options.presentation);
         let state = UiState::for_operation(!demo, options.operation);
         let desktop = platform == Platform::Windows && options.desktop_shortcut;
         let start_menu = platform == Platform::Windows && options.start_menu_shortcut;
-        Self {
+        let mut view = Self {
             platform,
             closing: None,
             options,
@@ -622,12 +613,17 @@ impl InstallerView {
             migration_confirmed: false,
             state,
             bridge,
-            last_demo_step: Instant::now(),
+            poll_task: None,
+            component_labels: OnceCell::new(),
             status_note: None,
             local_error: None,
             render_reported: false,
             probe_started,
+        };
+        if !demo {
+            view.resume_polling(cx);
         }
+        view
     }
 
     fn text(&self, key: &str) -> String {
@@ -907,11 +903,7 @@ impl InstallerView {
         if !self.state.request_launch() {
             return;
         }
-        if self
-            .bridge
-            .as_ref()
-            .is_none_or(|bridge| bridge.commands.send(UiCommand::LaunchInstalled).is_err())
-        {
+        if !self.dispatch(UiCommand::LaunchInstalled, cx) {
             self.state.close_responses();
         }
         cx.notify();
@@ -968,23 +960,79 @@ impl InstallerView {
         self.request_close(cx);
     }
 
-    fn poll(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-        if self.bridge.is_some() {
-            // A bounded drain keeps a noisy event producer from blocking the UI.
-            for _ in 0..128 {
-                if self.state.disconnected() {
-                    break;
+    fn dispatch(&mut self, command: UiCommand, cx: &mut Context<Self>) -> bool {
+        if let Some(bridge) = &self.bridge
+            && bridge.commands.send(command).is_err()
+        {
+            return false;
+        }
+        self.resume_polling(cx);
+        true
+    }
+
+    // Both hosts use std::mpsc, so unsolicited messages and channel closure
+    // still need a periodic check. Replacing the task cancels any idle timer
+    // immediately after a command. Receivers always stay owned by the view.
+    fn resume_polling(&mut self, cx: &mut Context<Self>) {
+        let mut delay = if self.demo() {
+            Self::DEMO_STEP
+        } else {
+            Duration::ZERO
+        };
+        self.poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                if !delay.is_zero() {
+                    cx.background_executor().timer(delay).await;
                 }
-                match self
-                    .bridge
-                    .as_ref()
-                    .expect("connected bridge")
-                    .snapshots
-                    .try_recv()
-                {
+                let Ok(Some(next)) = this.update(cx, |view, cx| {
+                    let saturated = view.poll(cx);
+                    view.next_poll_delay(saturated)
+                }) else {
+                    break;
+                };
+                delay = next;
+            }
+        }));
+    }
+
+    const DEMO_STEP: Duration = Duration::from_millis(450);
+
+    fn next_poll_delay(&self, saturated: bool) -> Option<Duration> {
+        if self.demo() {
+            return self.phase().is_running().then_some(Self::DEMO_STEP);
+        }
+        if self.state.disconnected() && !self.state.responses_open() {
+            return None;
+        }
+        Some(if saturated {
+            // Drain a burst over multiple frames without monopolizing input.
+            Duration::from_millis(16)
+        } else if self.phase().is_running()
+            || self.state.update_pending().is_some()
+            || self.state.launch_status() == &LaunchStatus::Pending
+        {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(200)
+        })
+    }
+
+    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
+        const SNAPSHOT_LIMIT: usize = 128;
+        const RESPONSE_LIMIT: usize = 32;
+        let mut changed = false;
+        let mut saturated = false;
+        // A bounded drain keeps a noisy event producer from blocking the UI.
+        if self.demo() {
+            changed = self.state.advance_demo();
+        } else if !self.state.disconnected()
+            && let Some(bridge) = &self.bridge
+        {
+            for count in 1..=SNAPSHOT_LIMIT {
+                match bridge.snapshots.try_recv() {
                     Ok(snapshot) => {
                         changed |= self.state.receive(snapshot);
+                        saturated |= count == SNAPSHOT_LIMIT;
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -993,15 +1041,16 @@ impl InstallerView {
                     }
                 }
             }
-            for _ in 0..32 {
-                match self
-                    .bridge
-                    .as_ref()
-                    .expect("connected bridge")
-                    .responses
-                    .try_recv()
-                {
-                    Ok(response) => changed |= self.state.receive_response(response),
+        }
+        if self.state.responses_open()
+            && let Some(bridge) = &self.bridge
+        {
+            for count in 1..=RESPONSE_LIMIT {
+                match bridge.responses.try_recv() {
+                    Ok(response) => {
+                        changed |= self.state.receive_response(response);
+                        saturated |= count == RESPONSE_LIMIT;
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         changed |= self.state.close_responses();
@@ -1009,9 +1058,6 @@ impl InstallerView {
                     }
                 }
             }
-        } else if self.last_demo_step.elapsed() >= Duration::from_millis(450) {
-            self.last_demo_step = Instant::now();
-            changed = self.state.advance_demo();
         }
         if changed {
             // A previous close warning no longer describes a terminal result,
@@ -1021,6 +1067,7 @@ impl InstallerView {
             }
             cx.notify();
         }
+        saturated
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -1059,20 +1106,15 @@ impl InstallerView {
             return;
         }
         self.status_note = None;
-        if let Some(bridge) = &self.bridge {
-            if bridge.commands.send(intent).is_err() {
-                self.disconnect(if self.uninstall() {
-                    "error.uninstall_start_delivery"
-                } else if self.upgrade() {
-                    "error.upgrade_start_delivery"
-                } else {
-                    "error.start_delivery"
-                });
-                cx.notify();
-                return;
-            }
+        if !self.dispatch(intent, cx) {
+            self.disconnect(if self.uninstall() {
+                "error.uninstall_start_delivery"
+            } else if self.upgrade() {
+                "error.upgrade_start_delivery"
+            } else {
+                "error.start_delivery"
+            });
         }
-        self.last_demo_step = Instant::now();
         cx.notify();
     }
 
@@ -1080,15 +1122,10 @@ impl InstallerView {
         if self.macos() || !self.state.request_cancel() {
             return;
         }
-        if let Some(bridge) = &self.bridge {
-            if bridge.commands.send(UiCommand::Cancel).is_err() {
-                self.disconnect("error.cancel_delivery");
-                self.status_note = None;
-                cx.notify();
-                return;
-            }
+        if !self.dispatch(UiCommand::Cancel, cx) {
+            self.disconnect("error.cancel_delivery");
+            self.status_note = None;
         }
-        self.last_demo_step = Instant::now();
         cx.notify();
     }
 
@@ -1869,6 +1906,7 @@ impl Render for InstallerView {
                                                     } else {
                                                         Locale::Chinese
                                                     };
+                                                view.component_labels.take();
                                                 window
                                                     .set_window_title(&window_title(&view.options));
                                                 cx.notify();

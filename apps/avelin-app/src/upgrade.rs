@@ -1,10 +1,14 @@
 //! Upgrade preflight and evidence. The Rust worker owns deployment and restoration.
 use crate::{execution_files::PinnedFile, resources};
 use anyhow::{Context, Result, ensure};
-use avelin_core::{Manifest, RECEIPT_NAME, Receipt, ShortcutKind, ShortcutRecord, reject_reparse};
+use avelin_core::{
+    FileResource, Manifest, RECEIPT_NAME, Receipt, ShortcutKind, ShortcutRecord, WindowsPath,
+    reject_reparse,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     ffi::c_void,
     path::{Path, PathBuf},
     ptr,
@@ -272,8 +276,18 @@ fn observe(path: &Path) -> Result<Option<OwnedResource>> {
     }))
 }
 
-fn same_relative(left: &str, right: &str) -> bool {
-    avelin_core::same_windows_name(&left.replace('/', "\\"), &right.replace('/', "\\"))
+fn file_paths(files: &[FileResource]) -> BTreeSet<WindowsPath> {
+    files
+        .iter()
+        .map(|file| WindowsPath::new(&file.path))
+        .collect()
+}
+
+fn resource_paths(resources: &[OwnedResource]) -> BTreeSet<WindowsPath> {
+    resources
+        .iter()
+        .map(|item| WindowsPath::new(&item.path.to_string_lossy()))
+        .collect()
 }
 
 /// Refuse new destinations whose parent is a file. File/directory shape changes
@@ -337,6 +351,13 @@ pub fn prepare(
     let mut backup = Vec::new();
     let mut preserved = Vec::new();
     let mut previously_absent = Vec::new();
+    // Modify may keep a changed file that was already installed. Upgrade
+    // must reject a modified file if the incoming payload would replace it.
+    let compared_paths = file_paths(if modify {
+        &receipt.files
+    } else {
+        &selected_files
+    });
     for file in &receipt.files {
         let path = target.join(&file.path);
         if let Some(current) = observe(&path)? {
@@ -344,10 +365,7 @@ pub fn prepare(
                 backup.push(current);
             } else {
                 ensure!(
-                    modify
-                        || !selected_files
-                            .iter()
-                            .any(|new| same_relative(&new.path, &file.path)),
+                    modify || !compared_paths.contains(&WindowsPath::new(&file.path)),
                     "upgrade would overwrite a modified installed file: {}",
                     path.display()
                 );
@@ -357,19 +375,14 @@ pub fn prepare(
             previously_absent.push(path);
         }
     }
+    let backed_up = resource_paths(&backup);
     for file in &selected_files {
         let path = target.join(&file.path);
         check_destination(&path, target)?;
         if path.try_exists()? {
             ensure!(
-                (modify
-                    && receipt
-                        .files
-                        .iter()
-                        .any(|old| same_relative(&old.path, &file.path)))
-                    || backup
-                        .iter()
-                        .any(|item| resources::same_path(&item.path, &path)),
+                (modify && compared_paths.contains(&WindowsPath::new(&file.path)))
+                    || backed_up.contains(&WindowsPath::new(&path.to_string_lossy())),
                 "upgrade destination conflicts with an unknown or modified resource: {}",
                 path.display()
             );
@@ -518,22 +531,17 @@ pub fn verify_preserved(previous: &PreviousInstallation) -> Result<()> {
 
 pub fn verify_removed(
     previous: &PreviousInstallation,
-    selected_files: &[avelin_core::FileResource],
+    selected_files: &[FileResource],
     target: &Path,
 ) -> Result<()> {
+    let selected = file_paths(selected_files);
+    let preserved = resource_paths(&previous.preserved);
     for old in &previous.receipt.files {
-        if selected_files
-            .iter()
-            .any(|new| same_relative(&new.path, &old.path))
-        {
+        if selected.contains(&WindowsPath::new(&old.path)) {
             continue;
         }
         let path = target.join(&old.path);
-        if previous
-            .preserved
-            .iter()
-            .any(|item| resources::same_path(&item.path, &path))
-        {
+        if preserved.contains(&WindowsPath::new(&path.to_string_lossy())) {
             continue;
         }
         ensure!(
@@ -548,10 +556,7 @@ pub fn verify_removed(
             .shortcuts
             .iter()
             .any(|item| item.kind == shortcut.kind)
-            || previous
-                .preserved
-                .iter()
-                .any(|item| resources::same_path(&item.path, path))
+            || preserved.contains(&WindowsPath::new(&shortcut.path))
         {
             continue;
         }
@@ -649,6 +654,37 @@ pub fn verify_journal(path: &Path, task_id: &str, terminal: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_paths_match_windows_aliases_without_overlapping_distinct_resources() {
+        let files = vec![FileResource {
+            path: "lib/Straße.dll".into(),
+            sha256: "a".repeat(64),
+            size: 2,
+            component_id: None,
+        }];
+        let resources = vec![OwnedResource {
+            path: PathBuf::from(r"C:\App\LIB\Straße.dll"),
+            sha256: files[0].sha256.clone(),
+            size: files[0].size,
+        }];
+        let selected = file_paths(&files);
+        let preserved = resource_paths(&resources);
+        assert!(selected.contains(&WindowsPath::new(r"LIB\straße.DLL")));
+        assert!(!selected.contains(&WindowsPath::new("lib/strasse.dll")));
+        for candidate in [
+            "c:/app/lib/Straße.dll",
+            "c:/app/lib/strasse.dll",
+            "c:/app/lib/Straße.dll.old",
+            "c:/other/lib/Straße.dll",
+        ] {
+            assert_eq!(
+                preserved.contains(&WindowsPath::new(candidate)),
+                resources::same_path(&resources[0].path, Path::new(candidate)),
+            );
+        }
+    }
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {

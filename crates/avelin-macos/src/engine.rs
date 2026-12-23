@@ -2,7 +2,9 @@
 //! manifest. A package is never extracted into an existing application.
 use crate::{Bundle, Manifest, Package, copy_bundle, tree::repair_snapshot, tree_hash};
 use anyhow::{Context, Result, ensure};
-use avelin_core::{Operation, hash_bytes, model::ensure_newer_version, reject_reparse};
+use avelin_core::{
+    Operation, hash_bytes, hash_file_with_buffer, model::ensure_newer_version, reject_reparse,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -119,10 +121,13 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 }
 
 fn write_json(path: &Path, value: &impl Serialize, replace: bool) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    let bytes = serde_json::to_vec(value)?;
+    write_state(path, &serde_json::to_vec(value)?, replace)
+}
+
+fn write_state(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     ensure!(bytes.len() <= 16 * 1024 * 1024, "state exceeds size limit");
-    temp.write_all(&bytes)?;
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     if replace {
         temp.persist(path)?;
@@ -182,7 +187,9 @@ pub fn inspect(package: &Package, home: &Path) -> Result<Status> {
         });
     };
     Ok(Status {
-        same_package: hash(&installed.manifest)? == hash(&package.manifest)?,
+        // Both manifests are validated, fully parsed values. Comparing them
+        // directly avoids serializing the embedded logo twice just to compare.
+        same_package: installed.manifest == package.manifest,
         installed_version: Some(installed.manifest.app_version),
         selected: installed.selected,
         pending,
@@ -318,7 +325,7 @@ impl Journal {
                 ensure_newer_version(&old.manifest.app_version, &pkg.manifest.app_version)?;
             } else {
                 ensure!(
-                    hash(&old.manifest)? == self.package_hash,
+                    old.manifest == pkg.manifest,
                     "maintenance requires the original installer"
                 );
             }
@@ -326,7 +333,7 @@ impl Journal {
         if let Some(new) = &self.after {
             new.validate(id)?;
             ensure!(
-                new.commit == self.task && hash(&new.manifest)? == self.package_hash,
+                new.commit == self.task && new.manifest == pkg.manifest,
                 "invalid transaction target"
             );
             if self.operation == Operation::Repair {
@@ -420,6 +427,10 @@ impl Journal {
 // Only replace incomplete bundles when every remaining node still belongs to
 // the original package. The pre-repair tree digest also binds the backup.
 fn verify_subset(current: &Path, original: &Path) -> Result<()> {
+    compare_nodes(current, original, &mut [0; 64 * 1024])
+}
+
+fn compare_nodes(current: &Path, original: &Path, scratch: &mut [u8]) -> Result<()> {
     let meta = fs::symlink_metadata(current)?;
     let expected = fs::symlink_metadata(original).context("unexpected file in application")?;
     ensure!(
@@ -443,15 +454,19 @@ fn verify_subset(current: &Path, original: &Path) -> Result<()> {
             .collect::<std::io::Result<BTreeSet<_>>>()?;
         for entry in fs::read_dir(current)? {
             let entry = entry?;
+            let name = entry.file_name();
             ensure!(
-                expected_names.contains(&entry.file_name()),
+                expected_names.contains(&name),
                 "unexpected or renamed application file"
             );
-            verify_subset(&entry.path(), &original.join(entry.file_name()))?;
+            compare_nodes(&entry.path(), &original.join(name), scratch)?;
         }
     } else {
         ensure!(
-            meta.is_file() && avelin_core::hash_file(current)? == avelin_core::hash_file(original)?,
+            meta.is_file()
+                && meta.len() == expected.len()
+                && hash_file_with_buffer(current, scratch)?
+                    == hash_file_with_buffer(original, scratch)?,
             "modified application file would be overwritten"
         );
     }
@@ -460,8 +475,9 @@ fn verify_subset(current: &Path, original: &Path) -> Result<()> {
 
 fn verify_bundle(path: &Path, bundle: &Bundle) -> Result<()> {
     reject_reparse(path)?;
+    let (digest, size) = tree_hash(path)?;
     ensure!(
-        tree_hash(path)? == (bundle.sha256.clone(), bundle.size),
+        digest == bundle.sha256 && size == bundle.size,
         "application changed, preserving {}",
         path.display()
     );
@@ -755,9 +771,15 @@ pub fn execute(
     check_destination_names(&paths.apps, &plan)?;
     let dir = paths.state.join(&plan.task);
     fs::create_dir(&dir)?;
-    // Persist the staging intent before allocating potentially large copies.
-    write_json(&dir.join("staging"), &hash(&plan)?, false)?;
-    write_json(&paths.pending, &plan, false)?;
+    // Bind both phase markers to the exact immutable bytes written here.
+    // finish() still rereads and verifies the on-disk journal at each boundary.
+    let plan_digest = {
+        let bytes = serde_json::to_vec(&plan)?;
+        let digest = hash_bytes(&bytes);
+        write_json(&dir.join("staging"), &digest, false)?;
+        write_state(&paths.pending, &bytes, false)?;
+        digest
+    };
     let mut prepare = || -> Result<()> {
         for (index, change) in changes.iter().enumerate() {
             if let Some(new) = change.new {
@@ -792,7 +814,7 @@ pub fn execute(
             paths.read_receipt(&package.manifest.app_id)? == plan.before,
             "receipt changed during transaction"
         );
-        write_json(&dir.join("committed"), &hash(&plan)?, false)
+        write_json(&dir.join("committed"), &plan_digest, false)
     })();
     #[cfg(test)]
     if result.is_ok() && tests::INTERRUPT_ON_COMMIT.replace(false) {

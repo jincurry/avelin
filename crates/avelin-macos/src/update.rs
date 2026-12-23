@@ -141,23 +141,15 @@ impl Mounted {
         );
         let pkg = Package::load(&app.join("Contents/Resources"))?;
         let plist = app.join("Contents/Info.plist");
-        ensure!(
-            fs::symlink_metadata(&plist)?.is_file(),
-            "missing installer property list"
-        );
+        let properties = crate::plist::BundleProperties::read(&plist)?;
         let identifier = format!("{}.avelin-installer", pkg.manifest.app_id);
         for (key, expected) in [
             ("CFBundleExecutable", "avelin-mac"),
             ("CFBundlePackageType", "APPL"),
             ("CFBundleIdentifier", identifier.as_str()),
         ] {
-            let value = Command::new("/usr/bin/plutil")
-                .args(["-extract", key, "raw", "-expect", "string", "-o", "-", "--"])
-                .arg(&plist)
-                .output()?;
             ensure!(
-                value.status.success()
-                    && std::str::from_utf8(&value.stdout)?.trim_end_matches('\n') == expected,
+                properties.string(key)? == expected,
                 "unexpected installer {key}"
             );
         }

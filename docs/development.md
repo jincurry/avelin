@@ -88,6 +88,34 @@ Rust 载荷目前不压缩，包大小限制与开销见 [CLI 契约](cli.md)。
 
 已有发布目录接入和品牌配置见[接入指南](getting-started.md)、[CLI 说明](cli.md)。`scripts/build-m0.ps1` 保留为早期 Nimbus 样例构建入口；新贡献者可以直接采用上面的源码命令。
 
+## Windows 性能对照
+
+在同一台机器上用相同的 Rust 工具链和 Release 配置分别构建基线和待测版。两个工作区应使用不同的 Cargo 目标目录，避免复用另一版的二进制。以下示例假定产物已分别放在 `target/before` 和 `target/after`，各有 `avelin-cli.exe`、`avelin-app.exe`、`avelin-engine.exe` 和 `nimbus-demo.exe`。每组按交替顺序运行三次。计时时避免并行编译或其他磁盘密集任务。
+
+### 打包与清单
+
+使用 Windows 版 CPython 3.11+ 运行 [CLI 基准](../tests/harness/scale/benchmark-windows.py)。两个 CLI 共用相同的运行时、引擎和示例程序。脚本会拒绝完全相同的 CLI，检查清单、Setup、后端和更新源的 SHA-256 是否一致，记录进程耗时和 Windows 报告的峰值工作集。任何一项输出不一致都会终止对照。脚本只生成安装包和本地更新源，不执行 Setup 或访问更新服务器。
+
+```powershell
+python tests/harness/scale/benchmark-windows.py --before target/before --after target/after --tools target/before
+```
+
+默认覆盖 1,000 条精确路径规则、10,000 个文件和一个 128 MiB 大文件加入口程序。可使用 `--cases rules small large` 选择场景，使用 `--files`、`--mib`、`--repeats` 调整规模。结果在 `target/bench-<随机标识>/results.json`。并行清单检查最多使用 8 个线程，输出保持固定顺序。组装和校验采用分块读写，内存仍会随文件条目数和清单大小增长。
+
+### 实际安装与卸载
+
+[安装基准](../tests/harness/scale/benchmark-install.ps1) 会在当前用户下运行真实安装器，请使用可信的本机产物。它用待测版 CLI 分别封装两组运行时和引擎，使用新的产品 ID、独立目录和相同的测试文件。不会创建快捷方式。成功安装后核验内容、安装收据和卸载注册，再通过正常卸载流程清理注册，并确认用户文件未被修改。
+
+```powershell
+$run = Join-Path 'target' ('install-bench-' + [guid]::NewGuid().ToString('N'))
+pwsh -NoProfile -File tests/harness/scale/benchmark-install.ps1 -Before target/before -After target/after -Sample target/before/nimbus-demo.exe -OutputRoot $run
+Get-Content -Raw (Join-Path $run 'results.json') | ConvertFrom-Json | Select-Object -ExpandProperty samples
+```
+
+默认 `-Files 64 -MiB 128 -Repeats 3`。每轮包含 1 个入口、1 个大文件和 62 个小文件。比较各操作的 `ms` 中位数，计时范围为主进程的实际生命周期。`peak_bytes` 是进程组工作集的离散采样峰值，目标间隔为 50 毫秒，可能漏过瞬时峰值或重复计入共享页。确认每行 `backend_observed` 为真后再比较内存。两种基准都保留证据，默认规模合计约需 20 GiB 空间。仅在确认卸载完成且不再需要复查时清理本次运行目录。若失败，先核对任务报告、注册状态和恢复记录。
+
+安装时先校验整个包和每个条目，再从已固定的文件句柄按需读取。修改组件只暂存新增内容和收据。独立文件复核最多使用 4 个线程，所有安装写入、事务日志落盘和回滚保持有序。大批量文件的中间进度通知可合并，取消检查仍逐文件进行。
+
 ## Rust 引擎真实进程验收
 
 源码测试完成后，可在本机显式运行完整安装链。脚本使用新的随机产品 ID、全新安装目录和独立临时目录；真正创建当前用户的测试快捷方式和卸载登记。输出目录必须是本项目 `target/` 下尚不存在的路径。

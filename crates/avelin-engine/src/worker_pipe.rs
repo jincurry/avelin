@@ -10,7 +10,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct State {
@@ -19,10 +19,39 @@ struct State {
     stop: AtomicBool,
 }
 type SendRequest = (Value, mpsc::Sender<Result<(), String>>);
+
+// Each progress frame waits for the pipe thread to write it. Only sample
+// repeated, intermediate progress, never control messages or checkpoints.
+#[derive(Default)]
+struct ProgressCadence {
+    last: Option<(String, u64, Instant)>,
+}
+impl ProgressCadence {
+    fn should_send(&mut self, phase: &str, completed: u64, total: u64, now: Instant) -> bool {
+        if total < 32 || !matches!(phase, "preparing" | "running" | "extracting") {
+            self.last = None;
+            return true;
+        }
+        if let Some((previous, count, when)) = &mut self.last
+            && previous == phase
+            && *count == total
+        {
+            if completed < total && now.duration_since(*when) < Duration::from_millis(50) {
+                return false;
+            }
+            *when = now;
+        } else {
+            self.last = Some((phase.to_owned(), total, now));
+        }
+        true
+    }
+}
+
 pub struct Observer {
     state: Arc<State>,
     sender: mpsc::SyncSender<SendRequest>,
     worker: Option<thread::JoinHandle<()>>,
+    cadence: Option<ProgressCadence>,
 }
 impl Observer {
     pub fn new(mut connection: transport::Connection) -> Result<Self> {
@@ -83,7 +112,11 @@ impl Observer {
             state,
             sender,
             worker: Some(worker),
+            cadence: None,
         })
+    }
+    pub fn enable_progress_coalescing(&mut self) {
+        self.cadence = Some(ProgressCadence::default());
     }
     fn send(&self, event: Value) -> Result<()> {
         self.connected()?;
@@ -127,6 +160,11 @@ impl Observer {
 }
 impl EngineObserver for Observer {
     fn progress(&mut self, phase: &str, completed: u64, total: u64) -> Result<()> {
+        if let Some(cadence) = &mut self.cadence
+            && !cadence.should_send(phase, completed, total, Instant::now())
+        {
+            return self.connected();
+        }
         self.send(json!({"kind":"progress","phase":phase,"completed":completed,"total":total}))
     }
     fn checkpoint(&mut self) -> Result<bool> {
@@ -140,5 +178,38 @@ impl Drop for Observer {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bursts_keep_phase_boundaries_and_completion() {
+        let now = Instant::now();
+        let mut cadence = ProgressCadence::default();
+        assert!(cadence.should_send("preparing", 0, 10_000, now));
+        assert!(!cadence.should_send("preparing", 0, 10_000, now));
+        let sent: Vec<_> = (1..=10_000)
+            .filter(|&n| cadence.should_send("extracting", n, 10_000, now))
+            .collect();
+        assert_eq!(sent, [1, 10_000]);
+        for phase in ["finalizing", "cancelling", "cleanup_completed"] {
+            assert!(cadence.should_send(phase, 0, 10_000, now));
+        }
+    }
+
+    #[test]
+    fn suppressed_progress_does_not_postpone_next_update() {
+        let now = Instant::now();
+        let mut cadence = ProgressCadence::default();
+        assert!(cadence.should_send("running", 1, 100, now));
+        assert!(!cadence.should_send("running", 2, 100, now + Duration::from_millis(49)));
+        let later = now + Duration::from_millis(50);
+        assert!(cadence.should_send("running", 3, 100, later));
+        assert!(cadence.should_send("running", 3, 101, later));
+        assert!(cadence.should_send("running", 1, 3, later));
+        assert!(cadence.should_send("running", 2, 3, later));
     }
 }

@@ -100,19 +100,18 @@ fn run() -> Result<i32> {
     let mut observer = pipe::Observer::new(connection)?;
     let result = (|| -> Result<avelin_engine::EngineOutcome> {
         verify_session(session.path(), &plan, coordinator_pid)?;
-        let (bytes, manifest) =
-            avelin_core::embedded(&executable)?.context("native worker has no package")?;
-        plan.validate(&manifest)?;
-        validate_candidate(&plan, &manifest, &receipt)?;
-        let payload = avelin_core::native_payload::NativePayload::parse(&bytes, &manifest)?;
-        let shortcuts = task_shortcuts(&ini, &plan, &manifest)?;
+        let archive = avelin_core::native_payload::NativeArchive::open(&executable)?;
+        let manifest = archive.manifest();
+        plan.validate(manifest)?;
+        validate_candidate(&plan, manifest, &receipt)?;
+        let shortcuts = task_shortcuts(&ini, &plan, manifest)?;
         let request = EngineRequest {
-            manifest: &manifest,
+            manifest,
             plan: &plan,
             receipt: &receipt,
             session_dir: session.path(),
             worker_exe: &executable,
-            payload: Some(&payload),
+            payload: Some(avelin_engine::Payload::Indexed(&archive)),
             shortcuts,
             fault_after_files: ini.optional_count("fault_after_files")?,
             cancel_after_files: ini.optional_count("cancel_after_files")?,
@@ -123,6 +122,9 @@ fn run() -> Result<i32> {
             recovery_apply: ini.optional("recovery_apply") == Some("1"),
             repair_overwrite: ini.optional("repair_overwrite") == Some("1"),
         };
+        if request.cancel_after_files.is_none() && request.fault_after_files.is_none() {
+            observer.enable_progress_coalescing();
+        }
         avelin_engine::execute(request, &mut observer)
     })();
     // Only errors returned before managed mutations are confirmed failures.
@@ -194,8 +196,8 @@ fn launch_installed_uninstaller() -> Result<i32> {
     avelin_core::install_root(root)?;
     let _directory = execution_files::PinnedDirectory::open(root)?;
     let worker = execution_files::PinnedFile::open(&executable)?;
-    let (_payload, manifest) =
-        avelin_core::embedded(worker.path())?.context("installed worker package missing")?;
+    let manifest = avelin_core::embedded_manifest(worker.path())?
+        .context("installed worker package missing")?;
     let (_receipt_pin, receipt_bytes) =
         read_pinned(&root.join(avelin_core::RECEIPT_NAME), 32 * 1024 * 1024)?;
     let receipt: Receipt = serde_json::from_slice(&receipt_bytes)?;

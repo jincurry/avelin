@@ -485,14 +485,34 @@ pub fn read_bytes(path: &str, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub fn write_new_bytes(path: &str, bytes: &[u8]) -> Result<String> {
+    write_new(path, |file| {
+        file.write_all(bytes)?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    })
+}
+
+pub fn write_new_entry(
+    path: &str,
+    mut entry: &mut dyn Read,
+    expected: &str,
+    buffer: &mut [u8],
+) -> Result<String> {
+    write_new(path, |file| {
+        let digest = avelin_core::copy_hashed(&mut entry, file, buffer)?;
+        ensure!(digest == expected, "staged payload digest mismatch");
+        Ok(digest)
+    })
+}
+
+fn write_new(path: &str, write: impl FnOnce(&mut File) -> Result<String>) -> Result<String> {
     let path = checked_path(path)?;
     let _parents = pin_parents(&path)?;
     let mut file = open(&path, READ | WRITE | DELETE, 1, 0)?;
     let result = (|| {
         regular(&file)?;
-        file.write_all(bytes)?;
+        let digest = write(&mut file)?;
         file.sync_all()?;
-        Ok(hex::encode(Sha256::digest(bytes)))
+        Ok(digest)
     })();
     match result {
         Ok(hash) => Ok(hash),
@@ -533,45 +553,101 @@ pub(crate) fn append_durable_bytes(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn append_upgrade_journal(
-    path: &str,
-    task: &str,
-    event: &str,
-    resource: &str,
-    digest: &str,
-    result: &str,
-) -> Result<()> {
-    ensure!(
-        !task.is_empty()
-            && task.len() <= 128
-            && task
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-        "invalid transaction task identity"
-    );
-    ensure!(
-        !event.is_empty()
-            && event.len() <= 64
-            && event.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
-        "invalid transaction event"
-    );
-    ensure!(
-        digest.is_empty() || validate_hash(digest).is_ok(),
-        "invalid transaction digest"
-    );
-    let path = checked_path(path)?;
-    let _parents = pin_parents(&path)?;
-    let mut file = open(&path, READ | WRITE, if event == "begin" { 1 } else { 3 }, 0)?;
-    regular(&file)?;
-    file.seek(SeekFrom::End(0))?;
-    let mut bytes = serde_json::to_vec(
-        &serde_json::json!({"schema_version":1,"task_id":task,"event":event,"path":resource,"sha256":digest,"result":result,
-        "time_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()}),
-    )?;
-    bytes.push(b'\n');
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    Ok(())
+/// Keep one CREATE_NEW writer and its verified ancestors pinned through
+/// commit or rollback. Readers must share writes, but cannot write or rename.
+/// Each row still reaches disk before the associated mutation can proceed.
+pub(crate) struct Journal {
+    file: File,
+    _parents: Vec<File>,
+    task: String,
+    line: Vec<u8>,
+}
+
+impl Journal {
+    pub(crate) fn begin(path: &str, task: &str, target: &Path) -> Result<Self> {
+        ensure!(
+            !task.is_empty()
+                && task.len() <= 128
+                && task
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+            "invalid transaction task identity"
+        );
+        let target = target.to_str().context("deployment path is not Unicode")?;
+        let path = checked_path(path)?;
+        let parents = pin_parents(&path)?;
+        let file = open(&path, READ | WRITE, 1, 0)?;
+        let mut writer = Self {
+            file,
+            _parents: parents,
+            task: task.to_owned(),
+            line: Vec::new(),
+        };
+        writer.append("begin", target, "", "prepared")?;
+        Ok(writer)
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        event: &str,
+        resource: &Path,
+        digest: &str,
+        result: &str,
+    ) -> Result<()> {
+        ensure!(
+            !event.is_empty()
+                && event != "begin"
+                && event.len() <= 64
+                && event.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "invalid transaction event"
+        );
+        ensure!(
+            digest.is_empty() || validate_hash(digest).is_ok(),
+            "invalid transaction digest"
+        );
+        self.append(
+            event,
+            resource
+                .to_str()
+                .context("deployment path is not Unicode")?,
+            digest,
+            result,
+        )
+    }
+
+    fn append(&mut self, event: &str, path: &str, sha256: &str, result: &str) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct Row<'a> {
+            event: &'a str,
+            path: &'a str,
+            result: &'a str,
+            schema_version: u32,
+            sha256: &'a str,
+            task_id: &'a str,
+            time_ms: u128,
+        }
+        regular(&self.file)?;
+        self.file.seek(SeekFrom::End(0))?;
+        self.line.clear();
+        serde_json::to_writer(
+            &mut self.line,
+            &Row {
+                event,
+                path,
+                result,
+                schema_version: 1,
+                sha256,
+                task_id: &self.task,
+                time_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis(),
+            },
+        )?;
+        self.line.push(b'\n');
+        self.file.write_all(&self.line)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -929,31 +1005,55 @@ mod tests {
 
     #[test]
     fn upgrade_journal_requires_new_begin_and_appends_complete_task_records() {
+        use std::os::windows::fs::OpenOptionsExt;
         let f = Fixture::new();
         let path = f.name("journal.jsonl");
+        let target = Path::new(r"C:\app");
+        assert!(Journal::begin(&path, "bad task", target).is_err());
+        assert!(!Path::new(&path).exists());
+        let mut journal = Journal::begin(&path, "task", target).unwrap();
+        assert!(Journal::begin(&path, "task", target).is_err());
+        assert!(journal.record("begin", target, "", "prepared").is_err());
+        assert!(journal.record("not valid", target, "", "ignored").is_err());
         assert!(
-            append_upgrade_journal(&path, "task", "published", "C:\\app", "", "created").is_err()
+            journal
+                .record("published", target, "bad", "ignored")
+                .is_err()
         );
-        append_upgrade_journal(&path, "task", "begin", "C:\\app", "", "preparing").unwrap();
-        assert!(
-            append_upgrade_journal(&path, "task", "begin", "C:\\app", "", "preparing").is_err()
-        );
-        append_upgrade_journal(
-            &path,
-            "task",
-            "committed",
-            "C:\\app",
-            &"a".repeat(64),
-            "verified",
-        )
-        .unwrap();
-        let content = fs::read_to_string(path).unwrap();
+        assert!(fs::write(&path, b"replacement").is_err());
+        assert!(fs::rename(&path, f.name("target")).is_err());
+        assert!(fs::rename(&f.0, f.0.with_extension("moved")).is_err());
+        // Match the interruption harness's read-only FileShare.ReadWrite.
+        let mut observer = File::options()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        let mut content = String::new();
+        observer.read_to_string(&mut content).unwrap();
+        assert!(content.ends_with('\n'));
+        assert_eq!(content.lines().count(), 1);
+        journal
+            .record("committed", target, &"a".repeat(64), "verified")
+            .unwrap();
+        observer.read_to_string(&mut content).unwrap();
+        drop(observer);
+        drop(journal);
+        assert!(Journal::begin(&path, "task", target).is_err());
+        fs::rename(&path, f.name("target")).unwrap();
+        assert_eq!(fs::read_to_string(f.name("target")).unwrap(), content);
         assert!(content.ends_with('\n'));
         let records: Vec<serde_json::Value> = content
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["event"], "begin");
+        assert_eq!(records[0]["result"], "prepared");
+        assert_eq!(records[1]["schema_version"], 1);
+        assert_eq!(records[1]["path"], r"C:\app");
+        assert_eq!(records[1]["sha256"], "a".repeat(64));
+        assert!(records[1]["time_ms"].is_u64());
         assert_eq!(records[1]["task_id"], "task");
         assert_eq!(records[1]["event"], "committed");
     }

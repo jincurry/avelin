@@ -264,6 +264,10 @@ impl UiState {
         self.preflight_blocked = None;
     }
 
+    pub(crate) fn responses_open(&self) -> bool {
+        self.responses_open
+    }
+
     pub(crate) fn close_responses(&mut self) -> bool {
         if !self.responses_open {
             return false;
@@ -308,6 +312,9 @@ impl UiState {
         // The first terminal result is immutable for this single-operation view.
         // In particular, Unknown cannot become success or enable an automatic retry.
         if !self.connected || self.disconnected || self.snapshot.phase.is_terminal() {
+            return false;
+        }
+        if self.snapshot == snapshot && self.preflight_blocked.is_none() {
             return false;
         }
         self.snapshot = snapshot;
@@ -518,6 +525,24 @@ mod tests {
             total: Some(100),
             detail: format!("reported {phase:?}"),
         }
+    }
+
+    #[test]
+    fn unchanged_snapshots_skip_redraw_unless_they_clear_a_preflight_warning() {
+        let mut state = UiState::new(true);
+        assert!(state.request_start(true));
+        assert!(state.receive_response(UiResponse::PreflightBlocked {
+            detail: "Busy".into(),
+        }));
+        assert!(state.receive(UiSnapshot::default()));
+        assert!(state.preflight_blocked().is_none());
+        assert!(!state.receive(UiSnapshot::default()));
+        assert!(state.receive(snapshot(UiPhase::Installing)));
+        assert!(!state.receive(snapshot(UiPhase::Installing)));
+        assert!(state.receive(UiSnapshot {
+            detail: "New detail".into(),
+            ..snapshot(UiPhase::Installing)
+        }));
     }
 
     #[test]

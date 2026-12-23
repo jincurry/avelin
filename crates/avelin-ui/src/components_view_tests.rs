@@ -249,6 +249,54 @@ fn options(operation: Operation) -> UiOptions {
 }
 
 #[gpui_kit::test]
+fn component_labels_are_shared_until_selection_language_or_mode_changes(cx: &mut TestAppContext) {
+    let (fixture, _commands, _snapshots, _responses) = connected(cx, options(Operation::Modify));
+    let summary = fixture.update(cx, |view, _, _| view.component_size_summary());
+    assert!(summary.contains("1.0 KiB"));
+    cx.update_window(fixture.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("component-tools")
+                .label()
+                .unwrap()
+                .contains("可选")
+        );
+    })
+    .unwrap();
+    fixture.update(cx, |view, _, cx| {
+        assert_eq!(view.component_size_summary().as_ptr(), summary.as_ptr());
+        view.set_component("tools", true, cx);
+        assert!(view.component_size_summary().contains("3.0 KiB"));
+    });
+    cx.update_window(fixture.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("component-tools")
+                .label()
+                .unwrap()
+                .contains("将添加")
+        );
+        window.click("language", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("component-tools").label(),
+            Some("Tools，Optional tools，2.0 KiB，Will add")
+        );
+    })
+    .unwrap();
+    fixture.update(cx, |view, window, cx| {
+        assert_eq!(
+            view.component_size_summary().as_ref(),
+            "Selected component files 3.0 KiB"
+        );
+        view.switch_maintenance(Operation::Repair, window, cx);
+        assert!(view.component_labels.get().is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn checkbox_selection_clears_confirmation_and_is_frozen_with_start(cx: &mut TestAppContext) {
     let (fixture, commands, _snapshots, _responses) = connected(cx, options(Operation::Install));
     fixture.update(cx, |view, _, _| view.accepted = true);

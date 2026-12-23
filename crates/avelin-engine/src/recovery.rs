@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use avelin_core::{
-    InstallPlan, InstallScope, Manifest, Operation, RECEIPT_NAME, Receipt, hash_bytes,
+    InstallPlan, InstallScope, Manifest, Operation, RECEIPT_NAME, Receipt, WindowsPath, hash_bytes,
     session::{SessionRecord, running_process},
 };
 use serde::{Deserialize, Serialize};
@@ -266,28 +266,95 @@ pub(crate) fn make_record(
         next_registration: system::registration_expected(after),
     })
 }
+// The GUI dependency graph can enable serde_json/preserve_order even when
+// the separately built worker uses sorted keys. Write a stable field order,
+// and accept only the two exact byte sequences previously produced by v1/v2.
+struct Seal {
+    ordered: Vec<u8>,
+    sorted: Vec<u8>,
+}
+
+impl Seal {
+    fn encode(value: impl Serialize) -> Result<Self> {
+        let ordered = serde_json::to_vec_pretty(&value)?;
+        let fields: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&ordered)?;
+        Ok(Self {
+            ordered,
+            sorted: serde_json::to_vec_pretty(&fields)?,
+        })
+    }
+
+    fn matches(&self, digest: &str) -> bool {
+        hash_bytes(&self.ordered) == digest || hash_bytes(&self.sorted) == digest
+    }
+
+    fn check(&self, path: &Path) -> Result<()> {
+        ensure!(
+            self.matches(&digest(path)?),
+            "invalid recovery seal: {}",
+            path.display()
+        );
+        Ok(())
+    }
+}
+
 pub(crate) fn marker_bytes(request: &EngineRequest<'_>, record_hash: &str) -> Result<Vec<u8>> {
-    marker_for(
-        &request.plan,
+    Ok(marker_for(
+        request.plan,
         request.receipt,
         request.session_dir,
         record_hash,
-    )
+    )?
+    .ordered)
 }
 fn marker_for(
     plan: &InstallPlan,
     receipt: &Receipt,
     session: &Path,
     record_hash: &str,
-) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec_pretty(
-        &serde_json::json!({"schema_version":2,"engine":"rust","task_id":plan.task_id,"app_id":plan.app_id,"operation":plan.operation,"installation_id":receipt.installation_id,"session_dir":session,"recovery_sha256":record_hash,"notice":"Unfinished native transaction. Use recovery with the original package and retained session."}),
-    )?)
+) -> Result<Seal> {
+    #[derive(Serialize)]
+    struct Marker<'a> {
+        schema_version: u32,
+        engine: &'static str,
+        task_id: &'a str,
+        app_id: &'a str,
+        operation: Operation,
+        installation_id: &'a str,
+        session_dir: &'a Path,
+        recovery_sha256: &'a str,
+        notice: &'static str,
+    }
+    Seal::encode(Marker {
+        schema_version: 2,
+        engine: "rust",
+        task_id: &plan.task_id,
+        app_id: &plan.app_id,
+        operation: plan.operation,
+        installation_id: &receipt.installation_id,
+        session_dir: session,
+        recovery_sha256: record_hash,
+        notice: "Unfinished native transaction. Use recovery with the original package and retained session.",
+    })
+}
+
+fn decision_seal(task: &str, hash: &str, decision: &str) -> Result<Seal> {
+    #[derive(Serialize)]
+    struct Decision<'a> {
+        schema_version: u32,
+        task_id: &'a str,
+        recovery_sha256: &'a str,
+        decision: &'a str,
+    }
+    Seal::encode(Decision {
+        schema_version: 1,
+        task_id: task,
+        recovery_sha256: hash,
+        decision,
+    })
 }
 pub(crate) fn commit_bytes(task: &str, record_hash: &str) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec_pretty(
-        &serde_json::json!({"schema_version":1,"task_id":task,"recovery_sha256":record_hash,"decision":"committed"}),
-    )?)
+    Ok(decision_seal(task, record_hash, "committed")?.ordered)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,11 +388,38 @@ struct JournalRow {
     path: PathBuf,
     sha256: String,
 }
+
+// A path alone does not authorize a mutation. Keep each intent paired with
+// its exact digest, and only the first nonempty identity for each directory.
+#[derive(Default)]
+struct JournalEvidence {
+    publish: BTreeSet<(WindowsPath, String)>,
+    delete: BTreeSet<(WindowsPath, String)>,
+    directories: BTreeMap<WindowsPath, String>,
+}
+impl JournalEvidence {
+    fn index(&mut self, row: JournalRow) {
+        match row.event.as_str() {
+            "publish_intent" => {
+                self.publish.insert((key(&row.path), row.sha256));
+            }
+            "delete_intent" => {
+                self.delete.insert((key(&row.path), row.sha256));
+            }
+            "directory_created" if !row.sha256.is_empty() => {
+                self.directories.entry(key(&row.path)).or_insert(row.sha256);
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Loaded {
     record: RecoveryRecord,
     record_hash: String,
+    marker_hash: Option<String>,
     session: SessionRecord,
-    rows: Vec<JournalRow>,
+    evidence: JournalEvidence,
     committed: bool,
     finished: bool,
 }
@@ -388,9 +482,10 @@ fn validate_resources(record: &RecoveryRecord, manifest: &Manifest, session: &Pa
             kind,
         )?));
     }
-    let check = |resource: &Resource| -> Result<()> {
+    let check = |resource: &Resource| -> Result<WindowsPath> {
+        let name = key(&resource.path);
         ensure!(
-            allowed.contains(&key(&resource.path)),
+            allowed.contains(&name),
             "recovery destination is outside package ownership"
         );
         avelin_core::reject_reparse(&resource.path)?;
@@ -398,35 +493,35 @@ fn validate_resources(record: &RecoveryRecord, manifest: &Manifest, session: &Pa
             resource.sha256.len() == 64 && resource.sha256.bytes().all(|v| v.is_ascii_hexdigit()),
             "invalid recovery resource digest"
         );
-        Ok(())
+        Ok(name)
     };
+    let receipt_key = key(&root.join(RECEIPT_NAME));
+    let staging_dir = session.join("staging");
     let mut stages = BTreeSet::new();
     for item in &record.stage {
-        check(&item.resource)?;
-        if let Some(file) = next_files.get(&key(&item.resource.path)) {
+        let name = check(&item.resource)?;
+        if let Some(file) = next_files.get(&name) {
             ensure!(
                 item.resource.sha256 == file.sha256 && item.resource.size == file.size,
                 "staged component resource differs from selected manifest baseline"
             );
             ensure!(
-                record.plan.operation != Operation::Modify
-                    || !previous_files.contains(&key(&item.resource.path)),
+                record.plan.operation != Operation::Modify || !previous_files.contains(&name),
                 "component change attempted to rewrite an unchanged resource"
             );
         } else {
             ensure!(
-                !previous_files.contains(&key(&item.resource.path)),
+                !previous_files.contains(&name),
                 "retired component was staged for deployment"
             );
             ensure!(
-                record.plan.operation != Operation::Modify
-                    || key(&item.resource.path) == key(&root.join(RECEIPT_NAME)),
+                record.plan.operation != Operation::Modify || name == receipt_key,
                 "component change recovery cannot replace internal resources or shortcuts"
             );
         }
+        let is_receipt = name == receipt_key;
         ensure!(
-            stages.insert(key(&item.resource.path))
-                && item.source.parent() == Some(session.join("staging").as_path()),
+            stages.insert(name) && item.source.parent() == Some(staging_dir.as_path()),
             "invalid or duplicate staged resource"
         );
         confirm(&item.source, &item.resource.sha256)?;
@@ -434,7 +529,7 @@ fn validate_resources(record: &RecoveryRecord, manifest: &Manifest, session: &Pa
             fs::metadata(&item.source)?.len() == item.resource.size,
             "staging size mismatch"
         );
-        if key(&item.resource.path) == key(&root.join(RECEIPT_NAME)) {
+        if is_receipt {
             let staged: Receipt = serde_json::from_slice(&read(&item.source)?)?;
             staged.validate_manifest(manifest)?;
             let mut expected = record.receipt.clone();
@@ -444,10 +539,11 @@ fn validate_resources(record: &RecoveryRecord, manifest: &Manifest, session: &Pa
                 serde_json::to_value(&staged)? == serde_json::to_value(&expected)?,
                 "recovery receipt publication differs from frozen component intent"
             );
+            let worker_key = key(&root.join("uninstall.exe"));
             let worker_hash = record
                 .stage
                 .iter()
-                .find(|v| key(&v.resource.path) == key(&root.join("uninstall.exe")))
+                .find(|v| key(&v.resource.path) == worker_key)
                 .map(|v| v.resource.sha256.as_str())
                 .or_else(|| {
                     previous
@@ -507,12 +603,12 @@ fn validate_resources(record: &RecoveryRecord, manifest: &Manifest, session: &Pa
             }
         }
     }
+    let backup_dir = session.join("backup");
     let mut backups = BTreeSet::new();
     for (index, item) in record.backup.iter().enumerate() {
-        check(&item.resource)?;
+        let name = check(&item.resource)?;
         ensure!(
-            backups.insert(key(&item.resource.path))
-                && item.source == session.join("backup").join(format!("old-{index}.bin")),
+            backups.insert(name) && item.source == backup_dir.join(format!("old-{index}.bin")),
             "invalid or duplicate backup resource"
         );
         confirm(&item.source, &item.resource.sha256)?;
@@ -523,24 +619,23 @@ fn validate_resources(record: &RecoveryRecord, manifest: &Manifest, session: &Pa
     }
     let mut preserved = BTreeSet::new();
     for item in &record.preserved {
-        check(item)?;
+        let name = check(item)?;
         ensure!(
-            preserved.insert(key(&item.path))
-                && !stages.contains(&key(&item.path))
-                && !backups.contains(&key(&item.path)),
+            !stages.contains(&name) && !backups.contains(&name) && preserved.insert(name),
             "preserved resource overlaps mutation"
         );
         confirm(&item.path, &item.sha256)?;
     }
     let mut absent = BTreeSet::new();
     for path in &record.absent_resources {
+        let name = key(path);
         ensure!(
             record.plan.operation == Operation::Modify
-                && allowed.contains(&key(path))
-                && absent.insert(key(path))
-                && !stages.contains(&key(path))
-                && !backups.contains(&key(path))
-                && !preserved.contains(&key(path)),
+                && allowed.contains(&name)
+                && !stages.contains(&name)
+                && !backups.contains(&name)
+                && !preserved.contains(&name)
+                && absent.insert(name),
             "invalid missing component state"
         );
         avelin_core::reject_reparse(path)?;
@@ -703,32 +798,33 @@ fn load(request: &RecoveryRequest<'_>) -> Result<Loaded> {
                 record.absent_resources == absent,
                 "component recovery missing-state snapshot changed"
             );
+            let backups: BTreeMap<_, _> = record
+                .backup
+                .iter()
+                .map(|b| (key(&b.resource.path), &b.resource))
+                .collect();
             for item in removed {
                 ensure!(
-                    record
-                        .backup
-                        .iter()
-                        .any(|b| key(&b.resource.path) == key(&item.path)
-                            && b.resource.sha256 == item.sha256
-                            && b.resource.size == item.size),
+                    backups
+                        .get(&key(&item.path))
+                        .is_some_and(|b| b.sha256 == item.sha256 && b.size == item.size),
                     "component recovery removed-file backup missing"
                 );
             }
+            let untouched: BTreeMap<_, _> =
+                record.preserved.iter().map(|p| (key(&p.path), p)).collect();
             for item in preserved {
                 ensure!(
-                    record
-                        .preserved
-                        .iter()
-                        .any(|p| key(&p.path) == key(&item.path)
-                            && p.sha256 == item.sha256
-                            && p.size == item.size),
+                    untouched
+                        .get(&key(&item.path))
+                        .is_some_and(|p| p.sha256 == item.sha256 && p.size == item.size),
                     "component recovery untouched-file snapshot missing"
                 );
             }
             ensure!(
-                record.backup.iter().any(|b| key(&b.resource.path)
-                    == key(&request.target.join(RECEIPT_NAME))
-                    && b.resource.sha256 == hash_bytes(&previous)),
+                backups
+                    .get(&key(&request.target.join(RECEIPT_NAME)))
+                    .is_some_and(|b| b.sha256 == hash_bytes(&previous)),
                 "component recovery original receipt backup missing"
             );
             system::snapshot_matches_product(&record.registration, request.manifest, request.target)
@@ -831,86 +927,69 @@ fn load(request: &RecoveryRequest<'_>) -> Result<Loaded> {
         bytes.ends_with(b"\n"),
         "transaction journal has an incomplete record; preserve evidence"
     );
-    let mut rows = Vec::new();
+    let marker = request.target.join(MARKER);
+    let seal = marker_for(&record.plan, &record.receipt, request.session, &record_hash)?;
+    let mut marker_hash = None;
+    let mut evidence = JournalEvidence::default();
+    let mut started = false;
+    let mut saw_commit = false;
     for line in bytes.split(|v| *v == b'\n').filter(|v| !v.is_empty()) {
         let row: JournalRow = serde_json::from_slice(line)?;
         ensure!(
             row.schema_version == 1 && row.task_id == record.plan.task_id,
             "journal task identity mismatch"
         );
-        rows.push(row);
-    }
-    ensure!(
-        rows.first().is_some_and(|v| v.event == "begin"),
-        "transaction begin evidence missing"
-    );
-    let marker_hash = hash_bytes(&marker_for(
-        &record.plan,
-        &record.receipt,
-        request.session,
-        &record_hash,
-    )?);
-    for row in rows
-        .iter()
-        .filter(|v| v.event == "marker_intent" || v.event == "marker_created")
-    {
         ensure!(
-            key(&row.path) == key(&request.target.join(MARKER)) && row.sha256 == marker_hash,
-            "recovery descriptor differs from original durable marker intent"
+            started || row.event == "begin",
+            "transaction begin evidence missing"
         );
+        started = true;
+        if matches!(row.event.as_str(), "marker_intent" | "marker_created") {
+            ensure!(
+                key(&row.path) == key(&marker)
+                    && seal.matches(&row.sha256)
+                    && marker_hash
+                        .as_ref()
+                        .is_none_or(|previous| previous == &row.sha256),
+                "recovery descriptor differs from original durable marker intent"
+            );
+            marker_hash = Some(row.sha256.clone());
+        }
+        saw_commit |= row.event == "committed";
+        evidence.index(row);
     }
+    ensure!(started, "transaction begin evidence missing");
     let committed_path = request.session.join("engine-commit.json");
     let committed = committed_path.try_exists()?;
     if committed {
-        confirm(
-            &committed_path,
-            &hash_bytes(&commit_bytes(&record.plan.task_id, &record_hash)?),
-        )?;
+        decision_seal(&record.plan.task_id, &record_hash, "committed")?.check(&committed_path)?;
     }
     ensure!(
-        committed || !rows.iter().any(|v| v.event == "committed"),
+        committed || !saw_commit,
         "commit seal disappeared; preserve evidence"
     );
-    let marker = request.target.join(MARKER);
     if marker.try_exists()? {
         confirm(
             &marker,
-            &hash_bytes(&marker_for(
-                &record.plan,
-                &record.receipt,
-                request.session,
-                &record_hash,
-            )?),
+            marker_hash.as_deref().context("missing marker intent")?,
         )?;
     }
     let done = request.session.join("recovery-complete.json");
     let finished = done.try_exists()?;
     if finished {
-        confirm(
-            &done,
-            &hash_bytes(&completion_bytes(
-                &record.plan.task_id,
-                &record_hash,
-                committed,
-            )?),
-        )?;
+        completion_seal(&record.plan.task_id, &record_hash, committed)?.check(&done)?;
     }
     let loaded = Loaded {
         record,
         record_hash,
+        marker_hash,
         session,
-        rows,
+        evidence,
         committed,
         finished,
     };
     check_disk(&loaded)?;
     Ok(loaded)
-}
-fn permitted(loaded: &Loaded, event: &str, path: &Path, hash: &str) -> bool {
-    loaded
-        .rows
-        .iter()
-        .any(|v| v.event == event && key(&v.path) == key(path) && v.sha256 == hash)
 }
 fn registry_current_allowed(
     loaded: &Loaded,
@@ -1029,13 +1108,16 @@ fn check_disk(loaded: &Loaded) -> Result<()> {
             ensure!(
                 before.is_some_and(|v| v.sha256 == hash)
                     || (hash == item.resource.sha256
-                        && permitted(loaded, "publish_intent", path, &hash)),
+                        && loaded.evidence.publish.contains(&(key(path), hash))),
                 "resource was modified after interruption; preserve it: {}",
                 path.display()
             );
-        } else if old.contains_key(&key(path)) {
+        } else if let Some(before) = old.get(&key(path)) {
             ensure!(
-                permitted(loaded, "delete_intent", path, &old[&key(path)].sha256),
+                loaded
+                    .evidence
+                    .delete
+                    .contains(&(key(path), before.sha256.clone())),
                 "owned original disappeared without a recorded mutation"
             );
         }
@@ -1055,17 +1137,15 @@ fn check_disk(loaded: &Loaded) -> Result<()> {
                     || new
                         .get(&key(&item.resource.path))
                         .is_some_and(|v| v.sha256 == hash
-                            && permitted(loaded, "publish_intent", &v.path, &hash)),
+                            && loaded.evidence.publish.contains(&(key(&v.path), hash))),
                 "original resource conflicts with recovery"
             );
         } else {
             ensure!(
-                permitted(
-                    loaded,
-                    "delete_intent",
-                    &item.resource.path,
-                    &item.resource.sha256
-                ),
+                loaded
+                    .evidence
+                    .delete
+                    .contains(&(key(&item.resource.path), item.resource.sha256.clone())),
                 "original resource vanished without mutation intent"
             );
         }
@@ -1090,10 +1170,16 @@ fn confirm_untouched(record: &RecoveryRecord) -> Result<()> {
     }
     Ok(())
 }
-fn completion_bytes(task: &str, hash: &str, committed: bool) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec_pretty(
-        &serde_json::json!({"schema_version":1,"task_id":task,"recovery_sha256":hash,"decision":if committed{"confirm_committed"}else{"rollback"}}),
-    )?)
+fn completion_seal(task: &str, hash: &str, committed: bool) -> Result<Seal> {
+    decision_seal(
+        task,
+        hash,
+        if committed {
+            "confirm_committed"
+        } else {
+            "rollback"
+        },
+    )
 }
 fn report(loaded: &Loaded, apply: bool) -> RecoveryReport {
     RecoveryReport {
@@ -1259,11 +1345,12 @@ pub(crate) fn recover(
     if !done.try_exists()? {
         owned::write_new_bytes(
             text(&done)?,
-            &completion_bytes(
+            &completion_seal(
                 &loaded.record.plan.task_id,
                 &loaded.record_hash,
                 loaded.committed,
-            )?,
+            )?
+            .ordered,
         )?;
     }
     let marker = request.target.join(MARKER);
@@ -1271,12 +1358,10 @@ pub(crate) fn recover(
         ensure!(
             owned::delete(
                 text(&marker)?,
-                &hash_bytes(&marker_for(
-                    &loaded.record.plan,
-                    &loaded.record.receipt,
-                    request.session,
-                    &loaded.record_hash
-                )?)
+                loaded
+                    .marker_hash
+                    .as_deref()
+                    .context("missing marker intent")?
             )? == "deleted",
             "transaction marker changed"
         );
@@ -1285,12 +1370,8 @@ pub(crate) fn recover(
         let mut dirs = loaded.record.absent_directories.clone();
         dirs.sort_by_key(|v| std::cmp::Reverse(v.components().count()));
         for path in dirs {
-            if let Some(row) = loaded.rows.iter().find(|row| {
-                row.event == "directory_created"
-                    && key(&row.path) == key(&path)
-                    && !row.sha256.is_empty()
-            }) {
-                let _ = owned::remove_empty_directory_owned(text(&path)?, &row.sha256);
+            if let Some(identity) = loaded.evidence.directories.get(&key(&path)) {
+                let _ = owned::remove_empty_directory_owned(text(&path)?, identity);
             }
         }
     }
@@ -1367,6 +1448,69 @@ pub(crate) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_seals_accept_only_exact_legacy_encodings() -> Result<()> {
+        let seal = decision_seal("task", "digest", "committed")?;
+        let ordered = "{\n  \"schema_version\": 1,\n  \"task_id\": \"task\",\n  \"recovery_sha256\": \"digest\",\n  \"decision\": \"committed\"\n}";
+        let sorted = "{\n  \"decision\": \"committed\",\n  \"recovery_sha256\": \"digest\",\n  \"schema_version\": 1,\n  \"task_id\": \"task\"\n}";
+        assert_eq!(seal.ordered, ordered.as_bytes());
+        for bytes in [ordered.as_bytes(), sorted.as_bytes()] {
+            assert!(seal.matches(&hash_bytes(bytes)));
+        }
+        assert!(!seal.matches(&hash_bytes(format!("{sorted}\n").as_bytes())));
+        assert!(!seal.matches(&hash_bytes(
+            &completion_seal("task", "digest", false)?.ordered
+        )));
+        Ok(())
+    }
+    #[test]
+    fn evidence_keeps_intent_digest_and_first_directory_identity_bound_to_path() {
+        let mut evidence = JournalEvidence::default();
+        let row = |event: &str, hash: &str| JournalRow {
+            schema_version: 1,
+            task_id: "task".into(),
+            event: event.into(),
+            path: PathBuf::from(r"C:\Apps\Straße"),
+            sha256: hash.into(),
+        };
+        for (event, hash) in [
+            ("publish_intent", "incoming"),
+            ("publish_intent", "other"),
+            ("delete_intent", "original"),
+            ("deleted", "unrelated"),
+            ("directory_created", ""),
+            ("directory_created", "first"),
+            ("directory_created", "second"),
+        ] {
+            evidence.index(row(event, hash));
+        }
+        let name = key(Path::new("c:/apps/straße"));
+        assert!(
+            evidence
+                .publish
+                .contains(&(name.clone(), "incoming".into()))
+        );
+        assert!(evidence.publish.contains(&(name.clone(), "other".into())));
+        assert!(
+            !evidence
+                .publish
+                .contains(&(name.clone(), "original".into()))
+        );
+        assert!(evidence.delete.contains(&(name.clone(), "original".into())));
+        assert!(
+            !evidence
+                .delete
+                .contains(&(name.clone(), "unrelated".into()))
+        );
+        assert_eq!(evidence.directories[&name], "first");
+        assert!(
+            !evidence
+                .delete
+                .contains(&(key(Path::new("c:/apps/strasse")), "original".into()))
+        );
+    }
+
     #[test]
     fn product_mutex_excludes_another_transaction_and_releases_with_its_owner() {
         let id = format!("org.avelin.mutex-test.{}", uuid::Uuid::new_v4().simple());

@@ -501,28 +501,52 @@ fn default_target(manifest: &Manifest) -> Result<PathBuf> {
     avelin_core::scope::default_install_root(manifest.install_scope, &manifest.directory_name)
 }
 
-fn environment(args: &Args) -> Result<(Arc<PinnedFile>, Manifest)> {
-    if let (Some(backend), Some(manifest)) = (&args.backend, &args.manifest) {
-        // Resolve caller-supplied relative inputs once, then pin the resulting path.
-        let input = PinnedFile::open(&std::path::absolute(manifest)?)?;
-        let manifest: Manifest = serde_json::from_slice(&input.read_bytes()?)?;
-        manifest.validate()?;
-        let backend = Arc::new(PinnedFile::open(&std::path::absolute(backend)?)?);
-        resources::validate_backend(&backend, &manifest)?;
-        return Ok((backend, manifest));
+/// Keep the same verified input pinned from scope selection through extraction.
+struct PackageInput {
+    _pin: PinnedFile,
+    reader: Option<std::io::Take<File>>,
+    manifest: Manifest,
+}
+
+impl PackageInput {
+    fn open(args: &Args) -> Result<Self> {
+        ensure!(
+            args.backend.is_some() == args.manifest.is_some(),
+            "--backend and --manifest must be provided together"
+        );
+        if let Some(path) = &args.manifest {
+            let input = PinnedFile::open(&std::path::absolute(path)?)?;
+            let manifest: Manifest = serde_json::from_slice(&input.read_bytes()?)?;
+            manifest.validate()?;
+            return Ok(Self {
+                _pin: input,
+                reader: None,
+                manifest,
+            });
+        }
+        let input = PinnedFile::open(&std::env::current_exe()?)?;
+        let (reader, manifest) =
+            avelin_core::open_embedded(input.path())?.context("no embedded package")?;
+        Ok(Self {
+            _pin: input,
+            reader: Some(reader),
+            manifest,
+        })
     }
-    ensure!(
-        args.backend.is_none() && args.manifest.is_none(),
-        "--backend and --manifest must be provided together"
-    );
-    // Keep the package and its ancestor paths immutable while the reader opens it.
-    let package = PinnedFile::open(&std::env::current_exe()?)?;
-    let (backend, manifest) = avelin_core::embedded(package.path())?
-        .context("no embedded payload; pass --backend and --manifest or --ui-demo")?;
-    let folder = session_root(args, manifest.install_scope)?;
-    let backend = execution_files::create_file(&folder, "backend.exe", &backend)?;
-    resources::validate_backend(&backend, &manifest)?;
-    Ok((Arc::new(backend), manifest))
+
+    fn environment(self, args: &Args) -> Result<(Arc<PinnedFile>, Manifest)> {
+        let backend = if let Some(mut reader) = self.reader {
+            let folder = session_root(args, self.manifest.install_scope)?;
+            let backend = execution_files::copy_reader(&folder, "backend.exe", &mut reader)?;
+            ensure!(reader.limit() == 0, "truncated embedded worker");
+            backend
+        } else {
+            let path = args.backend.as_deref().context("missing worker path")?;
+            PinnedFile::open(&std::path::absolute(path)?)?
+        };
+        resources::validate_backend(&backend, &self.manifest)?;
+        Ok((Arc::new(backend), self.manifest))
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -581,23 +605,10 @@ pub fn entry(mut args: Args) -> Result<i32> {
         drop(input);
         return launch_installed_maintenance(&args);
     }
-    if !args.ui_demo {
+    let package = if !args.ui_demo {
         // Inspect package scope before extracting a worker or touching machine state.
-        let input = PinnedFile::open(&std::path::absolute(
-            args.manifest
-                .as_ref()
-                .cloned()
-                .unwrap_or(std::env::current_exe()?),
-        )?)?;
-        let manifest: Manifest = if args.manifest.is_some() {
-            serde_json::from_slice(&input.read_bytes()?)?
-        } else {
-            avelin_core::embedded(input.path())?
-                .context("no embedded package")?
-                .1
-        };
-        manifest.validate()?;
-        if manifest.install_scope == avelin_core::InstallScope::AllUsers
+        let package = PackageInput::open(&args)?;
+        if package.manifest.install_scope == avelin_core::InstallScope::AllUsers
             && !avelin_core::scope::is_elevated()?
         {
             ensure!(
@@ -606,14 +617,19 @@ pub fn entry(mut args: Args) -> Result<i32> {
             );
             return crate::elevation::relaunch();
         }
-    }
+        Some(package)
+    } else {
+        None
+    };
     if args.operation == Operation::Uninstall {
         if let Some(root) = &args.install_dir {
             crate::upgrade::ensure_no_pending(root)?;
             let executable = std::env::current_exe()?;
             if resources::same_path(&executable, &root.join(".avelin/avelin-app.exe")) {
                 // The resident frontend must exit before its installation can be removed.
-                let (backend, manifest) = environment(&args)?;
+                let (backend, manifest) = package
+                    .context("resident package required")?
+                    .environment(&args)?;
                 let receipt =
                     resources::read_receipt(&manifest, root, &transport::current_user_sid()?)?;
                 validate_uninstaller(root, &backend, &receipt)?;
@@ -685,7 +701,7 @@ pub fn entry(mut args: Args) -> Result<i32> {
         #[cfg(not(feature = "gui"))]
         anyhow::bail!("rebuild with --features gui to run the GPUI experiment");
     }
-    let (backend, manifest) = environment(&args)?;
+    let (backend, manifest) = package.context("package required")?.environment(&args)?;
     // Discovery selects a confirmation page; it never applies recovery or repair.
     if args.operation != Operation::Uninstall {
         // An interrupted registration write can leave incomplete values. Find
@@ -2220,21 +2236,29 @@ fn verify_result(
             "receipt commit mismatch"
         );
         receipt.validate_manifest(manifest)?;
-        for f in &receipt.files {
-            ensure!(
-                hash_file(&target.join(&f.path))? == f.sha256,
-                "installed hash mismatch: {}",
-                f.path
-            );
-        }
         let uninstaller = PinnedFile::open(&target.join("uninstall.exe"))
             .context("uninstaller missing or unsafe")?;
-        ensure!(
-            manifest.runtime_sha256.as_deref()
-                == Some(hash_file(&target.join(".avelin/avelin-app.exe"))?.as_str()),
-            "uninstall runtime mismatch"
-        );
-        let actual_uninstaller_hash = uninstaller.sha256()?;
+        let actual_uninstaller_hash = std::thread::scope(|scope| -> Result<String> {
+            let worker =
+                std::thread::Builder::new().spawn_scoped(scope, || uninstaller.sha256())?;
+            let mut scratch = vec![0; 128 * 1024];
+            for f in &receipt.files {
+                ensure!(
+                    avelin_core::hash_file_with_buffer(&target.join(&f.path), &mut scratch)?
+                        == f.sha256,
+                    "installed hash mismatch: {}",
+                    f.path
+                );
+            }
+            ensure!(
+                manifest.runtime_sha256.as_deref()
+                    == Some(hash_file(&target.join(".avelin/avelin-app.exe"))?.as_str()),
+                "uninstall runtime mismatch"
+            );
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("uninstaller verification thread panicked"))?
+        })?;
         let actual_shortcuts = resources::verified_shortcuts(shortcuts, shortcut_evidence)?;
         ensure!(
             receipt.uninstaller_sha256.as_deref() == Some(actual_uninstaller_hash.as_str())

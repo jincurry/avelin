@@ -41,6 +41,15 @@ impl Fixture {
         options: UiOptions,
         platform: super::Platform,
     ) -> Self {
+        Self::with_bridge(cx, options, platform, None)
+    }
+
+    pub(super) fn with_bridge(
+        cx: &mut TestAppContext,
+        options: UiOptions,
+        platform: super::Platform,
+        bridge: Option<super::UiBridge>,
+    ) -> Self {
         options
             .presentation
             .validate()
@@ -50,8 +59,9 @@ impl Fixture {
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
-                let entity = cx
-                    .new(|cx| InstallerView::new(options, None, logo, None, platform, window, cx));
+                let entity = cx.new(|cx| {
+                    InstallerView::new(options, bridge, logo, None, platform, window, cx)
+                });
                 view = Some(entity.clone());
                 cx.new(|cx| Root::new(entity, window, cx))
             })

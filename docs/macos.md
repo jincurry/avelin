@@ -2,6 +2,26 @@
 
 当前是开发者预览。Avelin 接收一个已编译、可以在目标 Mac 上运行的 `.app`。应用的构建、业务数据迁移和版本兼容由应用开发者负责。请保留每次发布的原始安装镜像以便维护。
 
+## 先试用 Nimbus 演示
+
+Apple Silicon 用户可在 GitHub Actions 的 macOS installer validation 成功记录中下载 `macos-arm64-dev`。解开外层 ZIP，进入包含归档及校验文件的目录。
+
+```sh
+shasum -a 256 -c avelin-macos-arm64-dev.tar.gz.sha256
+mkdir avelin-dev && tar -xzf avelin-macos-arm64-dev.tar.gz -C avelin-dev
+cd avelin-dev
+shasum -a 256 -c SHA256SUMS
+open Nimbus-macOS.dmg
+```
+
+双击镜像中的 Avelin Installer.app。主程序 Nimbus Demo 必选，Nimbus Tools 可选。确认安装后，从访达的“前往文件夹”打开 `~/Applications`，启动应用可看到名称、版本和实际路径。再次打开原镜像可更改选择、修复或卸载。演示完全离线，不连接更新服务器。
+
+这个开发归档包含调试构建和临时签名的演示，系统可能阻止运行。也可以在 Mac 上从可信源码构建。使用归档中的 CLI 构包仍需 Xcode Command Line Tools。以下命令在解压目录内使用 Python 3.11 或以上版本重建演示，输出到新目录。
+
+```sh
+python3 example/build-demo.py --cli bin/avelin-cli --output rebuilt
+```
+
 ## 从源码构建
 
 在 Mac 安装 Rust stable、Xcode 和 Metal 编译工具。下面的命令从仓库根目录运行。Windows 上开发时可通过仓库的 macOS 工作流在云端构建。
@@ -66,12 +86,13 @@ bundle = "Notes Tools.app"
 | 卸载 | 用原包选择卸载，重新确认。发现新增文件、用户修改或归属冲突会停止操作 |
 | 中断恢复 | 使用发生中断的那份镜像，检查后显式确认恢复。提交前回退，提交后验证并完成登记 |
 
-如果使用命令行，可在挂载目录直接调用以下入口。各行是独立示例，执行前核对当前状态。升级使用新镜像的入口，恢复只能用于待恢复事务。
+如果使用命令行，可在挂载目录直接调用以下入口。各行是独立示例，执行前核对当前状态。默认安装使用配置的默认选择。示例中的修改操作需要存在 `tools` 组件，`init` 生成的初始配置只有主程序。升级使用新镜像的入口，恢复只能用于待恢复事务。
 
 ```sh
 runtime="./Avelin Installer.app/Contents/MacOS/avelin-mac"
 "$runtime" --inspect
-"$runtime" --silent --operation install --components core,tools
+"$runtime" --silent --operation install
+"$runtime" --silent --operation modify --components core,tools
 "$runtime" --silent --operation modify --components core
 "$runtime" --silent --operation repair
 "$runtime" --silent --operation upgrade
@@ -108,7 +129,7 @@ CLI 只下载到新文件。维护界面经用户确认下载到 Downloads，再
 
 ## 运行验收
 
-准备 Python 3、OpenSSL 和上述 Apple 工具。使用可打开图形窗口的普通用户会话，运行以下命令。
+准备 Python 3.11+、OpenSSL 和上述 Apple 工具。使用可打开图形窗口的普通用户会话，运行以下命令。演示构建输出目录需为新目录。
 
 ```sh
 cargo build --locked -p avelin-cli -p avelin-mac --bins
@@ -116,7 +137,8 @@ cargo test --locked -p avelin-cli --bin avelin-cli
 cargo test --locked -p avelin-macos --lib
 cargo test --locked -p avelin-mac
 cargo test --locked -p avelin-ui --lib mac_
-python3 tests/harness/macos-acceptance.py target/debug
+python3 examples/macos/build-demo.py --cli target/debug/avelin-cli --output target/demo
+python3 tests/harness/macos-acceptance.py target/debug target/demo/Nimbus-macOS.dmg
 ```
 
 脚本生成临时的应用、用户目录和本机 HTTPS 更新站点，验证拖拽镜像结构、向导窗口创建及渲染、静默安装、组件更改、修复、下载、升级与卸载。测试根证书只传给测试进程。另有子进程提前退出、记录篡改和恢复测试。自动渲染检查不覆盖人工视觉与辅助功能验收。此预览不包含 PKG、全局安装、Developer ID 签名、Apple 公证或面向公众的发行资格验证。

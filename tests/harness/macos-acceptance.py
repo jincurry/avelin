@@ -296,6 +296,43 @@ def verify_download(original_env, base, feed, image, destination, server):
             f"unexpected loopback HTTPS requests: {server.requests}")
 
 
+def smoke_window(runtime):
+    smoke = subprocess.run([runtime, "--smoke"], capture_output=True, text=True, timeout=30)
+    markers = ["AVELIN_UI_WINDOW_CREATED", "AVELIN_UI_VIEW_RENDER_CALLED",
+               "AVELIN_UI_SMOKE_TIMEOUT"]
+    require(smoke.returncode == 0 and all(m in smoke.stderr for m in markers),
+            f"installer window did not render and close successfully: {smoke.stderr}")
+
+
+def verify_demo(dmg, root):
+    # Test precisely the developer artifact, without touching the operator's
+    # home. Nimbus is intentionally separate from the loopback HTTPS fixture.
+    applications = Path(os.environ["HOME"]) / "Applications"
+    main = applications / "Nimbus Demo.app/Contents/MacOS/nimbus"
+    extra = applications / "Nimbus Tools.app/Contents/MacOS/nimbus"
+    with mounted(dmg) as volume:
+        app = volume / "Avelin Installer.app"
+        run(CODESIGN, "--verify", "--strict", app)
+        manifest = json.loads((app / "Contents/Resources/manifest.json").read_text())
+        require(manifest["app_id"] == "dev.avelin.macos.nimbus" and not manifest.get("updates"),
+                "demo must be offline and isolated from other products")
+        require(bytes(manifest["presentation"]["logo_png"]) ==
+                (root / "examples/nimbus/branding/nimbus.png").read_bytes(), "demo logo mismatch")
+        runtime = app / "Contents/MacOS/avelin-mac"
+        status(runtime, None, ["core"])
+        smoke_window(runtime)
+        run(runtime, "--silent", "--operation", "install", "--components", "core,tools")
+        status(runtime, "1.0.0", ["core", "tools"])
+        for path, name in [(main, "Nimbus Demo"), (extra, "Nimbus Tools")]:
+            require(run(path, "--version").strip() == name + " 1.0.0", "demo did not start")
+        run(runtime, "--silent", "--operation", "modify", "--components", "core")
+        require(main.is_file() and not extra.exists(), "demo deselection failed")
+        run(runtime, "--silent", "--operation", "uninstall")
+        status(runtime, None)
+        require(not main.exists() and not extra.exists(), "demo uninstall failed")
+    print("PASS offline Nimbus DMG, logo rendering, installed apps, deselection and uninstall")
+
+
 def accept(cli, root, server):
     original_env = os.environ.copy()
     home = root / "home"
@@ -316,11 +353,7 @@ def accept(cli, root, server):
     with mounted(base) as volume:
         runtime = installer(volume, a)
         status(runtime, None)
-        smoke = subprocess.run([runtime, "--smoke"], capture_output=True, text=True, timeout=30)
-        markers = ["AVELIN_UI_WINDOW_CREATED", "AVELIN_UI_VIEW_RENDER_CALLED",
-                   "AVELIN_UI_SMOKE_TIMEOUT"]
-        require(smoke.returncode == 0 and all(m in smoke.stderr for m in markers),
-                f"installer window did not render and close successfully: {smoke.stderr}")
+        smoke_window(runtime)
         status(runtime, None)
         run(runtime, "--silent", "--operation", "install")
         status(runtime, a, ["core"])
@@ -370,13 +403,17 @@ def accept(cli, root, server):
 
 
 if __name__ == "__main__":
-    if sys.platform != "darwin" or len(sys.argv) != 2:
-        sys.exit("macOS only: python3 tests/harness/macos-acceptance.py target/debug")
+    if sys.platform != "darwin" or len(sys.argv) not in (2, 3):
+        sys.exit("macOS only: python3 tests/harness/macos-acceptance.py target/debug [Nimbus-macOS.dmg]")
     cli_path = (Path(sys.argv[1]) / "avelin-cli").resolve(strict=True)
     work = Path(tempfile.mkdtemp(prefix="avelin-macos-acceptance-")).resolve()
     try:
         with update_server(work) as site:
             accept(cli_path, work, site)
+        if len(sys.argv) == 3:
+            demo = work / "Nimbus-macOS.dmg"
+            shutil.copyfile(Path(sys.argv[2]).resolve(strict=True), demo)
+            verify_demo(demo, Path(__file__).resolve().parents[2])
     finally:
         # Never recurse into a disk image left mounted after a failed detach.
         points = [*work.glob("mount-*"), *work.glob("*/mount-*")]

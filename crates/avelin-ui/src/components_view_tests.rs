@@ -86,6 +86,139 @@ fn mac_uninstall_requires_fresh_consent_even_without_optional_components(cx: &mu
     ));
 }
 
+#[gpui_kit::test]
+fn mac_component_changes_require_new_consent_after_edits_and_mode_switches(
+    cx: &mut TestAppContext,
+) {
+    for installed in [false, true] {
+        let mut config = options(Operation::Repair);
+        config.install_dir = "/test-home/Applications".into();
+        config.components[1].installed = installed;
+        config.components[1].selected = installed;
+        let (fixture, commands, _snapshots, _responses) =
+            super::operation_view_tests::connected_on(cx, config, super::Platform::MacOS);
+        cx.simulate_window_resize(fixture.window.into(), size(px(800.), px(960.)));
+        cx.update_window(fixture.window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("consent", cx);
+            window.click("maintenance-modify", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("consent").checked(), Some(false));
+            assert_eq!(window.find("component-tools").checked(), Some(installed));
+            window.click("component-core", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("component-core").checked(), Some(true));
+            window.click("consent", cx);
+            window.render_frame(cx);
+            window.click("start", cx);
+            assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+            window.click("component-tools", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("consent").checked(), Some(false));
+            window.click("start", cx);
+            assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+            for mode in [
+                "maintenance-uninstall",
+                "maintenance-repair",
+                "maintenance-modify",
+            ] {
+                window.click("consent", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("consent").checked(), Some(true));
+                window.click(mode, cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("consent").checked(), Some(false));
+                window.click("start", cx);
+                assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+            }
+            assert_eq!(window.find("component-tools").checked(), Some(!installed));
+            assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+            window.click("consent", cx);
+            window.click("start", cx);
+        })
+        .unwrap();
+        let expected = if installed {
+            vec!["core"]
+        } else {
+            vec!["core", "tools"]
+        };
+        assert!(matches!(commands.try_recv().unwrap(), UiCommand::Start {
+            operation: Some(Operation::Modify), selected_components: Some(ids),
+            desktop_shortcut: false, start_menu_shortcut: false, ..
+        } if ids == expected));
+        assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+    }
+}
+
+#[gpui_kit::test]
+fn mac_repair_and_recovery_confirm_the_operation_without_claiming_prior_findings(
+    cx: &mut TestAppContext,
+) {
+    for (operation, chinese, english, action) in [
+        (
+            Operation::Repair,
+            "我确认修复此应用",
+            "I confirm this repair",
+            "Repair",
+        ),
+        (
+            Operation::Recover,
+            "我确认恢复上次中断的操作",
+            "I confirm recovery of the interrupted operation",
+            "Recover",
+        ),
+    ] {
+        let (fixture, commands, _snapshots, _responses) = super::operation_view_tests::connected_on(
+            cx,
+            UiOptions {
+                install_dir: "/test-home/Applications".into(),
+                allow_updates: true,
+                ..options(operation)
+            },
+            super::Platform::MacOS,
+        );
+        cx.update_window(fixture.window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("consent").label(), Some(chinese));
+            window.click("start", cx);
+            assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+            if operation == Operation::Recover {
+                for id in [
+                    "maintenance-uninstall",
+                    "maintenance-modify",
+                    "check-updates",
+                ] {
+                    assert!(window.try_find(id).is_none());
+                }
+            }
+            window.click("language", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("consent").label(), Some(english));
+            assert_eq!(window.find("start").label(), Some(action));
+            assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+            window.click("consent", cx);
+            window.render_frame(cx);
+            window.click("start", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("start").is_none());
+            assert!(window.try_find("cancel").is_none());
+        })
+        .unwrap();
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            UiCommand::Start {
+                operation: Some(operation),
+                selected_components: None,
+                migration_confirmed: false,
+                desktop_shortcut: false,
+                start_menu_shortcut: false,
+                install_dir: "/test-home/Applications".into(),
+            }
+        );
+        assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
+    }
+}
+
 fn options(operation: Operation) -> UiOptions {
     UiOptions {
         operation,

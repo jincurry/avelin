@@ -1,0 +1,23 @@
+schema_version = 2
+
+[app]
+id = "dev.avelin.macos.nimbus"
+name = "Nimbus Demo"
+version = "1.0.0"
+
+[macos]
+bundle = "Nimbus Demo.app"
+mode = "installer"
+
+[[macos.components]]
+id = "tools"
+label = "Nimbus Tools"
+bundle = "Nimbus Tools.app"
+description = "可选工具演示 / Optional companion app"
+default_selected = false
+
+[ui]
+locale = "auto"
+fallback_locale = "en-US"
+accent_color = "#176955"
+logo = "nimbus.png"

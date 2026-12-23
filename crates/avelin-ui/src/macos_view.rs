@@ -54,12 +54,12 @@ impl InstallerView {
                 "Select the apps to keep. Unchecked apps will be removed. Modified app bundles cannot be replaced or removed.",
             ),
             UiPhase::Ready if self.repair() => self.localized(
-                "使用此安装器补回缺失的应用包，保留已安装的组件选择。",
-                "Use this installer to restore missing app bundles and keep your component choices.",
+                "补回缺失的应用和应用包内丢失的文件，保留原有组件选择。",
+                "Restore missing apps and files inside app bundles. Your component choices stay the same.",
             ),
             UiPhase::Ready if self.recover() => self.localized(
-                "检查上一次中断的操作，根据保存的记录恢复或确认更改。",
-                "Check the interrupted operation and use its saved records to restore or confirm the changes.",
+                "根据保存的记录撤销未完成的更改，或核实已完成的操作。",
+                "Use the saved records to undo unfinished changes or verify a completed operation.",
             ),
             UiPhase::Succeeded if self.uninstall() => self.localized(
                 "已移除受管的应用包。",

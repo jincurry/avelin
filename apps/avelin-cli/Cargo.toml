@@ -16,8 +16,6 @@ uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 avelin-macos = { path = "../../crates/avelin-macos" }
-semver.workspace = true
 
 [dev-dependencies]
 avelin-macos = { path = "../../crates/avelin-macos" }
-semver.workspace = true

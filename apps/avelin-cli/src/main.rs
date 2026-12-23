@@ -30,7 +30,7 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Create an HTTPS update feed from the actual full Setup package.
+    /// Create an HTTPS update feed from the original Setup.exe or installer DMG.
     UpdateFeed {
         #[arg(long)]
         setup: PathBuf,
@@ -41,7 +41,7 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Check the update feed configured in an existing Setup; optionally download a verified newer Setup.
+    /// Check an installer’s update feed and optionally download a verified newer package.
     UpdateCheck {
         #[arg(long)]
         setup: PathBuf,

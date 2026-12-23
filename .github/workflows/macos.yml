@@ -24,9 +24,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
       - name: Check Apple tools
         run: |
           rustc --version
+          rustup component add rust-docs
+          echo "RUSTFLAGS=--remap-path-prefix=$HOME=/build/user" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --find metal
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -34,26 +39,36 @@ jobs:
           path: |
             ~/.cargo/registry
             target/debug
-          key: mac-arm64-v1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: mac-arm64-v2-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            mac-arm64-v1-${{ hashFiles('Cargo.lock') }}-
-            mac-arm64-v1-
+            mac-arm64-v2-${{ hashFiles('Cargo.lock') }}-
+            mac-arm64-v2-
       - name: Build the command line and native installer
-        run: cargo build --locked --workspace --bins
+        run: |
+          cargo fetch --locked --target aarch64-apple-darwin
+          cargo build --locked --workspace --bins
       - name: Test configuration, transactions and maintenance
         run: |
           cargo test --locked -p avelin-cli --bin avelin-cli
           cargo test --locked -p avelin-macos --lib
           cargo test --locked -p avelin-mac
+      - name: Build the offline demo with the paired developer tools
+        run: |
+          mkdir -p target/kit/bin target/kit/example
+          cp target/debug/avelin-cli target/debug/avelin-mac target/kit/bin
+          cp examples/macos/{avelin.toml,nimbus.toml,nimbus.m,build-demo.py} target/kit/example
+          cp examples/nimbus/branding/nimbus.png target/kit/example
+          python3 target/kit/example/build-demo.py --cli target/kit/bin/avelin-cli --output target/demo
       - name: Mount both disk image formats and exercise the installed apps
-        run: python3 tests/harness/macos-acceptance.py target/debug
+        run: python3 tests/harness/macos-acceptance.py target/kit/bin target/demo/Nimbus-macOS.dmg
       - name: Test shared Mac interactions
         run: cargo test --locked -p avelin-ui --lib mac_
       - name: Preserve the paired Mac developer tools
         run: |
-          mkdir -p target/kit/bin
-          cp target/debug/avelin-cli target/debug/avelin-mac target/kit/bin
+          python3 scripts/collect-macos-notices.py --output target/kit/third-party
           cp LICENSE NOTICE.md docs/macos.md target/kit
+          cp target/demo/Nimbus-macOS.dmg target/kit
+          (cd target/kit && shasum -a 256 bin/* Nimbus-macOS.dmg > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
           tar -C target/kit -czf target/avelin-macos-arm64-dev.tar.gz .
           cd target
           shasum -a 256 avelin-macos-arm64-dev.tar.gz > avelin-macos-arm64-dev.tar.gz.sha256

@@ -594,7 +594,6 @@ dependencies = [
  "avelin-core",
  "avelin-macos",
  "clap",
- "semver",
  "serde",
  "serde_json",
  "toml 0.9.12+spec-1.1.0",
@@ -637,8 +636,8 @@ dependencies = [
  "avelin-macos",
  "avelin-ui",
  "clap",
- "semver",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

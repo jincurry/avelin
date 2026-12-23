@@ -253,13 +253,17 @@ fn coordinate(
             }
             UiCommand::CheckForUpdates if ui.allow_updates && maintenance => {
                 available = None;
-                let detail = match verify_update_source(package, home).and_then(|()| update::check_cancel(&package.manifest,closing)) {
+                let lookup = verify_update_source(package, home)
+                    .and_then(|()| update::check_cancel(&package.manifest, closing));
+                let detail = match lookup {
                     Ok(Some(release)) => {
                         available = Some(release);
                         String::new()
                     }
                     Ok(None) => "当前已是最新版本。 / You’re up to date.".into(),
-                    Err(_) => "无法检查更新，请稍后重试。 / Unable to check for updates. Please try again.".into(),
+                    Err(_) => {
+                        "无法检查更新，请稍后重试。 / Unable to check for updates. Please try again.".into()
+                    }
                 };
                 let _ = feedback.send(UiResponse::UpdateStatus {
                     available_version: available.as_ref().map(|release| release.version.clone()),
@@ -274,11 +278,14 @@ fn coordinate(
                 let launched = verify_update_source(package, home)
                     .and_then(|()| update::open_upgrade(&package.manifest, release, closing))
                     .is_ok();
+                let detail = if launched {
+                    String::new()
+                } else {
+                    "无法下载、验证或打开更新，请重试。 / Could not download, verify or open the update. Please try again.".into()
+                };
                 let _ = feedback.send(UiResponse::UpdateStatus {
                     available_version: (!launched).then(|| release.version.clone()),
-                    detail: if launched { String::new() } else {
-                        "无法下载、验证或打开更新，请重试。 / Could not download, verify or open the update. Please try again.".into()
-                    },
+                    detail,
                     launched,
                 });
                 // Keep the snapshot channel open while the window displays
@@ -352,6 +359,82 @@ fn deploy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinator_only_deploys_confirmed_actions_in_the_current_home() -> Result<()> {
+        use avelin_macos::{Bundle, Manifest, tree_hash};
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        let root = home.join("image");
+        let source = root.join("core/Demo.app");
+        std::fs::create_dir_all(source.join("Contents"))?;
+        std::fs::write(source.join("Contents/test"), b"sample")?;
+        let (sha256, size) = tree_hash(&source)?;
+        let package = Package {
+            root,
+            manifest: Manifest {
+                schema_version: 1,
+                app_id: "org.avelin.demo".into(),
+                app_name: "Demo".into(),
+                app_version: "1.0.0".into(),
+                architectures: vec!["arm64".into()],
+                presentation: Default::default(),
+                updates: None,
+                bundles: vec![Bundle {
+                    id: "core".into(),
+                    label: "Demo".into(),
+                    description: String::new(),
+                    name: "Demo.app".into(),
+                    bundle_id: "org.avelin.demo".into(),
+                    default_selected: true,
+                    size,
+                    sha256,
+                }],
+            },
+        };
+        let start = |action, dir: PathBuf| -> Result<Vec<UiSnapshot>> {
+            let status = engine::inspect(&package, &home)?;
+            let initial = initial_operation(&status, &package.manifest.app_version, None)?;
+            let ui = options(&package, &home, &status, initial)?;
+            let (sender, commands) = mpsc::channel();
+            let (progress, snapshots) = mpsc::channel();
+            let (feedback, _responses) = mpsc::channel();
+            sender.send(UiCommand::Start {
+                install_dir: dir,
+                operation: Some(action),
+                selected_components: (action == Operation::Install).then(|| vec!["core".into()]),
+                desktop_shortcut: false,
+                start_menu_shortcut: false,
+                migration_confirmed: false,
+            })?;
+            drop(sender);
+            coordinate(
+                &package,
+                &home,
+                &ui,
+                commands,
+                progress,
+                feedback,
+                &AtomicBool::new(false),
+            );
+            Ok(snapshots.into_iter().collect())
+        };
+        let apps = home.join("Applications");
+        let installed = apps.join("Demo.app/Contents/test");
+        assert!(start(Operation::Install, home.join("Elsewhere"))?.is_empty());
+        assert!(start(Operation::Uninstall, apps.clone())?.is_empty());
+        assert!(!apps.exists());
+        for action in [Operation::Install, Operation::Repair, Operation::Uninstall] {
+            if action == Operation::Repair {
+                std::fs::remove_file(&installed)?;
+            }
+            let results = start(action, apps.clone())?;
+            assert_eq!(results.first().unwrap().phase, UiPhase::Preparing);
+            assert_eq!(results.last().unwrap().phase, UiPhase::Succeeded);
+            assert_eq!(installed.exists(), action != Operation::Uninstall);
+        }
+        Ok(())
+    }
 
     #[test]
     fn never_apply_maintenance_to_a_different_build_or_over_a_pending_transaction() {

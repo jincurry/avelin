@@ -840,8 +840,8 @@ impl InstallerView {
     fn repair_policy(&self) -> String {
         if self.macos() {
             return self.localized(
-                "如果应用包内容已变更，修复不会覆盖它。",
-                "Repair will not overwrite a modified app bundle.",
+                "修复不会覆盖已修改的文件，也不会删除新增文件。",
+                "Repair will not overwrite modified files or remove added files.",
             );
         }
         if self.options.repair_overwrite {
@@ -1646,7 +1646,14 @@ impl InstallerView {
             })
             .child(
                 Checkbox::new("consent")
-                    .label(if self.repair() {
+                    .label(if self.macos() && self.repair() {
+                        self.localized("我确认修复此应用", "I confirm this repair")
+                    } else if self.macos() {
+                        self.localized(
+                            "我确认恢复上次中断的操作",
+                            "I confirm recovery of the interrupted operation",
+                        )
+                    } else if self.repair() {
                         self.localized(
                             "我已查看检查结果，确认按上述方式修复",
                             "I reviewed the findings and confirm this repair",

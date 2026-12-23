@@ -11,7 +11,7 @@ Avelin 使用 TOML 描述产品和品牌。Rust CLI 在目标系统上构包，G
 | Windows x64 | 含 EXE 的应用发布目录 | 单个 Setup.exe | [Windows 接入](docs/getting-started.md) |
 | macOS | 已编译的 .app，可附带独立的可选应用 | 带品牌向导或拖拽安装的 DMG | [macOS 构建、安装与维护](docs/macos.md) |
 
-macOS 向导安装到当前用户的 `~/Applications`，可升级、修复、恢复、卸载、更改组件及检查 HTTPS 更新。拖拽模式只分发原应用。请从源码构建 Mac 工具，现有 Windows Release 不含 Mac 组件。
+macOS 向导安装到当前用户的 `~/Applications`，可升级、修复、恢复、卸载、更改组件及检查 HTTPS 更新。拖拽模式只分发原应用。可从源码构建，或使用 macOS 工作流提供的 [Apple Silicon 开发工具和离线演示](docs/macos.md)。现有 Windows Release 不含 Mac 组件。
 
 ## Windows 能力
 

@@ -35,6 +35,21 @@ Windows x64 的依赖可达范围以 `avelin-app`、`avelin-cli` 和 `avelin-eng
 
 实际依赖与许可文本数量以每次 `inventory.json` 为准。仅在锁文件、未进入采集图的包另列；更新锁文件后重新采集。
 
+### macOS 开发工具归档
+
+Mac CI 以 `avelin-cli` 和 `avelin-mac` 为入口，按 `aarch64-apple-darwin` 解析当前锁文件。先用同一 Rust 工具链准备依赖和标准库声明，再在仓库根目录运行采集与摘要检查。
+
+```sh
+rustup component add rust-docs
+cargo fetch --locked --target aarch64-apple-darwin
+python3 scripts/collect-macos-notices.py --output target/kit/third-party
+python3 scripts/collect-third-party.py --verify target/kit/third-party
+```
+
+归档内的 `third-party/NOTICE.md` 汇总可达依赖与待复核项。`inventory.json` 记录版本、来源、构建或运行等角色、许可文件及摘要。采集器保留原始许可和 NOTICE、上游补文、Lucide 与 Feather 图标声明、指定依赖的源码及 Rust 标准库版权材料。如果发布包中缺少许可全文，采集器会保留能找到的声明并将缺项列入 `unknowns.json`。
+
+macOS 入口只在内存中读取原始 Cargo 图，归档中不写入工作区与缓存路径。生成后还会检查本机目录标识。此范围对应 CI 开发工具，不覆盖使用者另行打包的应用和可选组件。正式分发前仍应复核归档清单与未确认项。
+
 ## 源码公开与二进制分发
 
 MIT 允许使用 Avelin 自有内容；第三方文件仍按原许可处理。Apache-2.0 包含保留许可、适用声明及修改说明等要求，MPL 对覆盖文件及其修改生效。[Apache 官方许可](https://www.apache.org/licenses/LICENSE-2.0)、[Mozilla MPL FAQ](https://www.mozilla.org/en-US/MPL/2.0/FAQ/)

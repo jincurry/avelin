@@ -26,6 +26,7 @@ CODE_EXTENSIONS = {".rs", ".c", ".cpp", ".h", ".py", ".js"}
 NATIVE_EXTENSIONS = {".dll", ".lib", ".a", ".so", ".dylib", ".exe"}
 FONT_EXTENSIONS = {".ttf", ".otf", ".woff", ".woff2"}
 ROOTS = {"x86_64-pc-windows-msvc": ["avelin-app", "avelin-cli", "avelin-engine"]}
+MAC_ROOTS = {"aarch64-apple-darwin": ["avelin-cli", "avelin-mac"]}
 
 
 def digest(data: bytes) -> str:
@@ -144,7 +145,7 @@ def dependency_roles(metadata, root_names):
     return roles
 
 
-def collect(args):
+def collect(args, *, macos=False):
     project = no_reparse(args.project_root)
     output = no_reparse(args.output)
     if output.exists() and any(output.iterdir()):
@@ -155,19 +156,33 @@ def collect(args):
     lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     lock_map = {(p["name"], p["version"], p.get("source")): p for p in lock["package"]}
     package_map, roles_by_target, metadata_records = {}, {}, []
-    for target, roots in ROOTS.items():
+    targets = MAC_ROOTS if macos else ROOTS
+    for target, roots in targets.items():
         invocation = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
-                      "--filter-platform", target, "--features", "avelin-app/gui"]
+                      "--filter-platform", target]
+        if not macos:
+            invocation.extend(["--features", "avelin-app/gui"])
         raw = command(invocation, project)
         metadata = json.loads(raw)
-        metadata_path = output / "metadata" / (target + ".json.gz")
-        metadata_path.parent.mkdir(parents=True, exist_ok=True)
-        # Exact raw evidence, compressed without wall-clock gzip timestamps.
-        metadata_path.write_bytes(gzip.compress(raw, mtime=0))
-        metadata_records.append({"target": target, "roots": roots, "arguments": invocation,
-                                 "json_sha256": digest(raw), "path": metadata_path.relative_to(output).as_posix()})
+        if macos:
+            local = {p["name"] for p in metadata["packages"] if p["source"] is None}
+            if not set(roots).issubset(local):
+                raise RuntimeError("Missing macOS toolkit root in the dependency graph")
+            # The Mac archive goes directly to Actions. Never write Cargo's
+            # machine-dependent workspace/cache paths or raw graph into it.
+            metadata_records.append({"target": target, "roots": roots, "arguments": invocation,
+                                     "scope": "Reachable crates and roles only; raw Cargo metadata omitted"})
+        else:
+            metadata_path = output / "metadata" / (target + ".json.gz")
+            metadata_path.parent.mkdir(parents=True, exist_ok=True)
+            # Exact raw evidence, compressed without wall-clock gzip timestamps.
+            metadata_path.write_bytes(gzip.compress(raw, mtime=0))
+            metadata_records.append({"target": target, "roots": roots, "arguments": invocation,
+                                     "json_sha256": digest(raw), "path": metadata_path.relative_to(output).as_posix()})
         roles_by_target[target] = dependency_roles(metadata, roots)
         for package in metadata["packages"]:
+            if macos and package["id"] not in roles_by_target[target]:
+                continue
             package_map[package["id"]] = package
 
     inputs = project / "packaging" / "third-party" / "inputs"
@@ -252,7 +267,15 @@ def collect(args):
             elif binding not in {"Cargo .cargo_vcs_info.json exact commit", "License-only upstream follow-up; source tree unchanged"}:
                 unknowns.append({"component": package_slug, "issue": "Supplement is not bound to this published crate commit", "detail": supplement.get("version_binding")})
         if not texts and not declarations:
-            unknowns.append({"component": package_slug, "issue": "No actual license/NOTICE text found; SPDX declaration alone is not treated as clearance"})
+            missing = {"component": package_slug, "issue": "No actual license/NOTICE text found; SPDX declaration alone is not treated as clearance"}
+            if macos:
+                for name in ["Cargo.toml", "Cargo.toml.orig", "README.md"]:
+                    path = root / name
+                    if path.is_file():
+                        declarations.append(copy_evidence(path, output, f"declarations/{package_slug}/{name}",
+                                                          origin="Published crate declaration"))
+                missing["declarations"] = declarations
+            unknowns.append(missing)
         # Source delivery for the actual weak-copyleft crate; do not equate this
         # collection policy with a legal finding that the crate is linked.
         if (package.get("license") and "MPL-2.0" in package["license"]) or (supplement and supplement.get("preserve_source_and_declarations")):
@@ -291,11 +314,19 @@ def collect(args):
             unknowns.append({"component": "Rust standard library", "issue": "Local COPYRIGHT-library.html missing"})
     rust_record = {"rustc": rust_version, "license_texts": rust_texts,
                    "scope": "Compiled Rust standard-library attribution; compiler executable itself is not shipped in the DevKit"}
-    native.append({"component": "MSVC static CRT / Windows SDK", "scope": ".cargo/config.toml enables +crt-static on the Windows x64 target; OS import libraries also appear in crate inventory",
+    if macos:
+        if not rust_texts:
+            raise RuntimeError("Missing Rust COPYRIGHT-library.html in the active toolchain")
+        if not any(a.get("kind") == "embedded-svg-icons" and a["license"] and a["files"] for a in assets):
+            raise RuntimeError("Missing GPUI icon selection or Lucide/Feather attribution")
+        native.append({"component": "macOS frameworks and system tools",
+                       "scope": "Used on the host. The collector does not ship Xcode, Apple SDKs or system executables."})
+    else:
+        native.append({"component": "MSVC static CRT / Windows SDK", "scope": ".cargo/config.toml enables +crt-static on the Windows x64 target; OS import libraries also appear in crate inventory",
                    "distribution": "No Visual Studio compiler/SDK/standalone system DLLs are copied by this collector",
                    "status": "Redistribution rights derive from the builder's applicable Microsoft terms, not Cargo SPDX declarations"})
-    unknowns.append({"component": "Microsoft build/runtime inputs", "issue": "Applicable Visual Studio/SDK redistribution entitlement is not certified by this collector; verify publisher entitlement before public distribution"})
-    assets.append({"component": "Microsoft YaHei UI / Georgia / Windows fallback fonts", "kind": "system-font-reference",
+        unknowns.append({"component": "Microsoft build/runtime inputs", "issue": "Applicable Visual Studio/SDK redistribution entitlement is not certified by this collector; verify publisher entitlement before public distribution"})
+        assets.append({"component": "Microsoft YaHei UI / Georgia / Windows fallback fonts", "kind": "system-font-reference",
                    "scope": "Selected by family name in view.rs; font bytes are not copied by the application or collector. No font redistribution license granted."})
     local_vendor = []
     for folder in [project / "vendor", project / "packaging/vendor"]:
@@ -306,8 +337,10 @@ def collect(args):
     else:
         native.append({"component": "workspace vendor trees", "scope": "No vendor/ or packaging/vendor/ tree exists; registry native libraries inventoried separately"})
 
+    platform = "macOS arm64" if macos else "Windows x64"
+    excluded_key = "locked_not_in_macos_graph" if macos else "locked_not_in_windows_graphs"
     excluded = [{"name": p["name"], "version": p["version"], "source": p.get("source"), "checksum": p.get("checksum"),
-                 "scope": "Locked but absent from the filtered Windows x64 metadata graph; not asserted to be delivered"}
+                 "scope": f"Locked but absent from the filtered {platform} metadata graph; not asserted to be delivered"}
                 for p in lock["package"] if p.get("source") and (p["name"], p["version"], p.get("source")) not in resolved_keys]
     project_metadata = tomllib.loads((project / "Cargo.toml").read_text(encoding="utf-8-sig"))["workspace"]["package"]
     project_spdx = project_metadata.get("license")
@@ -320,19 +353,21 @@ def collect(args):
     inventory = {"schema_version": 1, "status": "COLLECTED_WITH_DECLARED_LIMITATIONS", "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                  "cargo_lock_sha256": before_lock, "cargo_metadata": metadata_records, "supplement_input": supplement_input,
                  "project_license": project_license,
-                 "crates": crates, "locked_not_in_windows_graphs": excluded, "assets": assets, "native_inputs": native,
+                 "crates": crates, excluded_key: excluded, "assets": assets, "native_inputs": native,
                  "rust_standard_library": rust_record, "sources": source_records,
                  "unknowns": unknowns, "limitations": ["No compatibility/legal certification", "Cargo metadata over-includes build/dev/feature-unified dependencies", "Source/header-only copyright notices are retained only for the components whose complete sources are supplied and recorded in sources; other crate headers are not exhaustively collected or classified by filename scanning", "No build, installation or network access performed by this generator"]}
     save(output / "inventory.json", inventory)
     save(output / "unknowns.json", unknowns)
     notice = ["# Third-party notices / 第三方许可材料", "", "This bundle records local locked-source evidence. It is not legal certification or a license grant for Avelin.",
               f"Avelin original content: {project_spdx or 'not selected'}; see the recorded project license text. Third-party terms remain separate.", "",
-              f"Cargo.lock SHA256: `{before_lock}`", f"Windows metadata crates: {len(crates)}; other locked packages: {len(excluded)}.", "",
+              f"Cargo.lock SHA256: `{before_lock}`", f"{'macOS arm64' if macos else 'Windows'} metadata crates: {len(crates)}; other locked packages: {len(excluded)}.", "",
               "Actual license/NOTICE files are copied unchanged into `licenses/`; source locations, versions, declared SPDX expressions and hashes appear in `inventory.json`.",
               "The declared SPDX expression is reported verbatim; an OR expression is not silently replaced by a license selected by this collector.",
-              "", "## Embedded icons and fonts", "", "GPUI Kit Assets bundles Lucide (ISC) and Feather-derived (MIT) SVG icons; preserve LICENSE-LUCIDE. Windows fonts are referenced by name, not redistributed.",
+              "", "## Embedded icons and fonts", "", "GPUI Kit Assets bundles Lucide (ISC) and Feather-derived (MIT) SVG icons; preserve LICENSE-LUCIDE. " +
+              ("macOS system fonts are not redistributed." if macos else "Windows fonts are referenced by name, not redistributed."),
               "", "## Native inputs", "",
-              "Rust standard-library attribution is in licenses/rust-standard-library. Microsoft compiler/SDK/runtime rights remain governed by the publisher's applicable Microsoft terms.",
+              "Rust standard-library attribution is in licenses/rust-standard-library. " +
+              ("macOS system frameworks and tools are provided by the host." if macos else "Microsoft compiler/SDK/runtime rights remain governed by the publisher's applicable Microsoft terms."),
               "", "## Declared limitations", ""]
     notice += [f"- **{item['component']}**: {item['issue']}" for item in unknowns]
     notice += ["", "## Crates", "", "| Crate | Declared SPDX | Collected texts |", "|---|---|---|"]
@@ -344,7 +379,7 @@ def collect(args):
              for p in sorted(walk_files(output)) if p.name != "FILES.json"]
     save(output / "FILES.json", {"schema_version": 1, "algorithm": "SHA256", "files": files})
     verified = verify(output)
-    return {**verified, "crates": len(crates), "locked_not_in_windows_graphs": len(excluded), "unknowns": len(unknowns), "output": str(output)}
+    return {**verified, "crates": len(crates), excluded_key: len(excluded), "unknowns": len(unknowns), "output": str(output)}
 
 
 def verify(output: Path):

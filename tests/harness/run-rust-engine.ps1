@@ -10,7 +10,9 @@ param(
     [Parameter(Mandatory)][string]$RustWorker,
     [Parameter(Mandatory)][string]$OutputRoot,
     [string]$Sample = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'examples/nimbus/payload/nimbus-demo.exe'),
-    [ValidateRange(10, 1800)][int]$TimeoutSeconds = 180
+    [ValidateRange(10, 1800)][int]$TimeoutSeconds = 180,
+    # After the retained-scene assertions, exercise normal recovery and uninstall.
+    [switch]$RecoverRetainedScene
 )
 
 Set-StrictMode -Version Latest
@@ -123,7 +125,7 @@ function InvokeProcess([string]$Executable, [string[]]$Arguments, [string]$Name,
         do {
             $exited = $process.WaitForExit(200); $reported = -not $AwaitReport
             if ($AwaitReport -and (Test-Path -LiteralPath $AwaitReport)) {
-                try { $reported = (Json $AwaitReport).result -in @('Succeeded', 'Failed', 'Cancelled', 'Unknown') } catch { $reported = $false }
+                try { $reported = (Json $AwaitReport).result -in @('Succeeded', 'Failed', 'Cancelled', 'Unknown', 'NotStarted') } catch { $reported = $false }
             }
             if ($exited -and $stdout.IsCompleted -and $stderr.IsCompleted -and ($reported -or $process.ExitCode -ne 0)) { break }
             if ($timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
@@ -156,24 +158,104 @@ function HashRegion([IO.Stream]$Stream, [long]$Count) {
         return [Convert]::ToHexString($hasher.GetHashAndReset()).ToLowerInvariant()
     } finally { $hasher.Dispose() }
 }
+# ZLibStream can read past the end of a stream and can treat truncated input as
+# EOF. Supply the last byte separately and fail on attempts to read beyond it.
+# This lets the test reject both missing trailers and extra packed bytes.
+class NativeZlibBlock : System.IO.MemoryStream {
+    NativeZlibBlock([byte[]]$bytes) : base($bytes, $false) {}
+    [int] Read([byte[]]$buffer, [int]$offset, [int]$count) {
+        $left = $this.Length - $this.Position
+        if ($left -eq 0 -and $count -gt 0) { throw 'Truncated zlib block' }
+        if ($left -gt 1) { $count = [Math]::Min($count, [int]$left - 1) }
+        return ([System.IO.MemoryStream]$this).Read($buffer, $offset, $count)
+    }
+}
+function HashPackedEntry([IO.Stream]$Stream, [long]$Size, [long]$End, [object]$Stats) {
+    if ($Size -lt 1KB) {
+        Require ($Size -le $End - $Stream.Position) 'Small entry exceeds payload bounds'
+        return HashRegion $Stream $Size
+    }
+    $hasher = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    try {
+        while ($Size -gt 0) {
+            $length = [int][Math]::Min([long]256KB, $Size)
+            Require ($End - $Stream.Position -ge 4) 'Missing native block size'
+            $stored = [BitConverter]::ToUInt32((ReadBytes $Stream 4), 0)
+            Require ($stored -gt 0 -and $stored -le $length -and $stored -le $End - $Stream.Position) 'Invalid native block size'
+            $bytes = ReadBytes $Stream $stored
+            if ($stored -lt $length) {
+                $packed = [NativeZlibBlock]::new($bytes)
+                $decoder = [IO.Compression.ZLibStream]::new($packed, [IO.Compression.CompressionMode]::Decompress, $true)
+                try {
+                    $bytes = ReadBytes $decoder $length
+                    Require ($decoder.ReadByte() -eq -1 -and $packed.Position -eq $stored) 'Invalid zlib block boundary'
+                } finally { $decoder.Dispose(); $packed.Dispose() }
+                $Stats.compressed_blocks++
+            } else {
+                $Stats.raw_blocks++
+            }
+            $hasher.AppendData($bytes)
+            $Size -= $length
+        }
+        return [Convert]::ToHexString($hasher.GetHashAndReset()).ToLowerInvariant()
+    } finally { $hasher.Dispose() }
+}
 function VerifyNativeBundle([string]$Path, [object]$Manifest, [string]$ManifestHash) {
     $stream = [IO.File]::OpenRead($Path)
     try {
         $null = $stream.Seek(-72, [IO.SeekOrigin]::End); $footer = ReadBytes $stream 72
         Require ($script:Utf8.GetString($footer, 56, 16) -ceq 'AVELIN-M0-PACK01') 'Native worker bundle footer missing'
         $workerSize = [BitConverter]::ToUInt64($footer, 0); $payloadSize = [BitConverter]::ToUInt64($footer, 8); $manifestSize = [BitConverter]::ToUInt64($footer, 16)
-        Require ($workerSize -eq (Get-Item -LiteralPath $script:WorkerBinary).Length -and $workerSize + $payloadSize + $manifestSize -eq $stream.Length - 72) 'Native bundle bounds or executable size differ'
+        Require ($workerSize -eq (Get-Item -LiteralPath $script:WorkerBinary).Length -and $payloadSize -ge 32 -and $payloadSize -le 1GB -and $manifestSize -gt 0 -and $manifestSize -le 32MB -and $payloadSize + $manifestSize -le 1GB -and $workerSize + $payloadSize + $manifestSize -eq $stream.Length - 72) 'Native bundle bounds or executable size differ'
         $stream.Position = 0
         Require ((HashRegion $stream $workerSize) -ceq (Hash $script:WorkerBinary)) 'Native backend executable is not the supplied Rust worker'
-        Require ($script:Utf8.GetString((ReadBytes $stream 16)) -ceq 'AVELIN-RUST-P001') 'Native payload magic differs'
-        Require ([BitConverter]::ToUInt32((ReadBytes $stream 4), 0) -eq 1 -and [BitConverter]::ToUInt32((ReadBytes $stream 4), 0) -eq @($Manifest.files).Count) 'Native payload version or file count differs'
+        Require ((HashRegion $stream ($payloadSize + $manifestSize)) -ceq [Convert]::ToHexString($footer, 24, 32).ToLowerInvariant()) 'Native bundle footer hash differs'
+        $stream.Position = $workerSize
+        $end = $workerSize + $payloadSize
+        $magic = $script:Utf8.GetString((ReadBytes $stream 16))
+        $version = [BitConverter]::ToUInt32((ReadBytes $stream 4), 0)
+        Require (($version -eq 1 -and $magic -ceq 'AVELIN-RUST-P001') -or ($version -eq 2 -and $magic -ceq 'AVELIN-RUST-P002')) 'Native payload magic/version differs'
+        $count = [BitConverter]::ToUInt32((ReadBytes $stream 4), 0)
+        Require ($count -gt 0 -and $count -le 50000 -and $count -eq @($Manifest.files).Count) 'Native payload file count differs'
         $runtimeSize = [BitConverter]::ToUInt64((ReadBytes $stream 8), 0)
-        Require ($runtimeSize -eq (Get-Item -LiteralPath $script:RuntimeBinary).Length -and (HashRegion $stream $runtimeSize) -ceq $Manifest.runtime_sha256) 'Native payload runtime differs'
-        foreach ($file in $Manifest.files) {
-            $size = [BitConverter]::ToUInt64((ReadBytes $stream 8), 0)
-            Require ($size -eq $file.size -and (HashRegion $stream $size) -ceq $file.sha256) "Native stored file differs: $($file.path)"
+        Require ($runtimeSize -gt 0 -and $runtimeSize -eq (Get-Item -LiteralPath $script:RuntimeBinary).Length) 'Native payload runtime length differs'
+        $stats = [pscustomobject]@{
+            version = $version; logical_bytes = 0L; stored_bytes = $payloadSize
+            compressed_blocks = 0; raw_blocks = 0; deduplicated_files = 0; deduplicated_bytes = 0L
         }
-        Require ($stream.Position -eq $workerSize + $payloadSize -and (HashRegion $stream $manifestSize) -ceq $ManifestHash) 'Native bundle has trailing payload or different manifest bytes'
+        $entries = @([pscustomobject]@{ path = 'runtime'; size = $runtimeSize; sha256 = $Manifest.runtime_sha256 }) + @($Manifest.files)
+        $physical = [bool[]]::new($entries.Count)
+        # Apply the same logical cap even when entries share stored bytes.
+        $remaining = 1GB - 32 - 8 * $count
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            $file = $entries[$i]
+            Require ($file.size -ge 0 -and $file.size -le $remaining) 'Decoded native payload exceeds bounds'
+            $remaining -= $file.size
+            $stats.logical_bytes += $file.size
+            if ($i -eq 0 -and $version -eq 1) { $descriptor = $runtimeSize }
+            else {
+                Require ($end - $stream.Position -ge 8) 'Missing native entry descriptor'
+                $descriptor = [BitConverter]::ToUInt64((ReadBytes $stream 8), 0)
+            }
+            if ($version -eq 2 -and $descriptor -ge 0x8000000000000000UL) {
+                $index = $descriptor -band [long]::MaxValue
+                Require ($index -lt $i -and $physical[$index]) 'Native reference must point to earlier stored data'
+                Require ($entries[$index].size -eq $file.size -and $entries[$index].sha256 -ceq $file.sha256) 'Native reference content differs'
+                $stats.deduplicated_files++
+                $stats.deduplicated_bytes += $file.size
+                continue
+            }
+            Require ($descriptor -eq $file.size) "Native entry length differs: $($file.path)"
+            if ($version -eq 2) { $digest = HashPackedEntry $stream $descriptor $end $stats }
+            else {
+                Require ($descriptor -le $end - $stream.Position) 'Stored entry exceeds payload bounds'
+                $digest = HashRegion $stream $descriptor
+            }
+            Require ($digest -ceq $file.sha256) "Native stored file differs: $($file.path)"
+            $physical[$i] = $true
+        }
+        Require ($stream.Position -eq $end -and (HashRegion $stream $manifestSize) -ceq $ManifestHash) 'Native bundle has trailing payload or different manifest bytes'
+        return $stats
     } finally { $stream.Dispose() }
 }
 function NewProduct([string]$Label) {
@@ -193,6 +275,7 @@ function BuildPackage([string]$Label, [string]$Version, [ValidateSet('a', 'b')][
     $project = Inside (Join-Path $script:RunRoot "project-$Label 中文") $script:RunRoot; $payload = Join-Path $project 'dist'
     $entry = if ($Layout -ceq 'a') { 'app.exe' } else { 'bin\app.exe' }
     CopyNew $script:SampleBinary (Join-Path $payload $entry)
+    CopyNew $script:SampleBinary (Join-Path $payload 'assets\copy.bin')
     $data = [ordered]@{ 'shared.txt' = "Shared version $Version"; 'unchanged.txt' = 'Same payload content'; 'assets\中文.txt' = 'Unicode payload' }
     if ($Layout -ceq 'a') { $data['obsolete\retired.txt'] = 'Old owned content'; $data['retired-user.txt'] = 'Old mutable test content' }
     else { $data['added.txt'] = 'New owned content' }
@@ -246,7 +329,17 @@ accent_color = "#245DA8"
         $actual = @($manifest.files | Where-Object path -CEQ $file.path)
         Require ($actual.Count -eq 1 -and $actual[0].sha256 -ceq $file.sha256 -and $actual[0].size -eq $file.size) 'Packaged payload differs from independent input'
     }
-    VerifyNativeBundle ([IO.Path]::ChangeExtension($setup, 'backend.exe')) $manifest (HashBytes $metadata)
+    $native = VerifyNativeBundle ([IO.Path]::ChangeExtension($setup, 'backend.exe')) $manifest (HashBytes $metadata)
+    Save "$Label.native-payload.json" $native
+    if ($native.version -eq 2) {
+        Require ($native.compressed_blocks -gt 0 -and $native.deduplicated_files -eq 1 -and $native.deduplicated_bytes -eq (Get-Item -LiteralPath $script:SampleBinary).Length) 'Native payload did not compress and deduplicate the fixture'
+    }
+    # Older P001 builders predate the payload statistics.
+    if ($native.version -eq 2 -or $built.PSObject.Properties.Name -ccontains 'payload') {
+        foreach ($property in $native.PSObject.Properties) {
+            Require ($property.Value -eq $built.payload.($property.Name)) "CLI payload statistic differs: $($property.Name)"
+        }
+    }
     [pscustomobject]@{ label = $Label; engine = 'rust'; setup = $setup; setup_sha256 = Hash $setup; manifest = $manifest; manifest_sha256 = HashBytes $metadata; manifest_file_sha256 = Hash $manifestFile; source_files = $source; source_directory = $payload }
 }
 function OperationReport([string]$Path, [string]$Operation, [string]$Label, [object]$Package, [string]$ExpectedResult = 'Succeeded', [int]$ExpectedCode = 0) {
@@ -341,10 +434,23 @@ function UninstallRegistered([object]$Package, [string]$Label) {
     $registry = @(RegistryState | Where-Object exists); Require ($registry.Count -gt 0) 'Missing registered uninstall entry'
     $resident = Join-Path $script:InstallRoot '.avelin\avelin-app.exe'; $prefix = '"' + $resident + '"'
     $command = [string]$registry[0].values.QuietUninstallString; Require ($command.StartsWith($prefix, [StringComparison]::Ordinal)) 'Uninstall command executable mismatch'
-    $reportPath = Join-Path $script:RunRoot "$Label.report.json"
-    $arguments = $command.Substring($prefix.Length).TrimStart() + ' --report "' + $reportPath + '"'
-    InvokeProcess $resident @() $Label $reportPath $arguments
-    $null = OperationReport $reportPath 'uninstall' $Label $Package
+    # A detached coordinator can report NotStarted even though its launcher
+    # exited successfully. Only retry a verified preflight block with no
+    # worker, no product changes and a fresh report for every attempt.
+    $before = ProductSnapshot
+    for ($attempt = 0; $attempt -le 2; $attempt++) {
+        $name = if ($attempt -eq 0) { $Label } else { "$Label-retry-$attempt" }
+        $reportPath = Join-Path $script:RunRoot "$name.report.json"
+        $arguments = $command.Substring($prefix.Length).TrimStart() + ' --report "' + $reportPath + '"'
+        InvokeProcess $resident @() $name $reportPath $arguments
+        $task = Json $reportPath
+        if ($task.result -cne 'NotStarted') { break }
+        Require ($task.operation -ceq 'uninstall' -and $task.coordinator_exit_code -eq 3 -and $task.worker_started -is [bool] -and -not $task.worker_started -and $task.diagnostic.code -ceq 'AVELIN_RESOURCES_IN_USE' -and (SamePath $task.install_dir $script:InstallRoot) -and (SamePath $task.report_path $reportPath)) 'Unexpected registered uninstall startup failure'
+        AssertUnchanged $before $name
+        Require ($attempt -lt 2) 'Registered uninstall remained blocked by preflight'
+        Start-Sleep -Milliseconds (500 * ($attempt + 1))
+    }
+    $null = OperationReport $reportPath 'uninstall' $name $Package
     Require (@(RegistryState | Where-Object exists).Count -eq 0) 'Uninstall registry key remains'
     foreach ($relative in @('.avelin-receipt.json', 'uninstall.exe', '.avelin')) { Require (-not (Test-Path -LiteralPath (Join-Path $script:InstallRoot $relative))) "Internal resource remains: $relative" }
 }
@@ -508,7 +614,8 @@ function UnknownUpgradeFixture([ValidateSet('after-commit', 'rollback')][string]
     InvokeProcess $old.setup @('--silent', '--install-dir', $script:InstallRoot, '--report', $installPath) "$Checkpoint-install" $installPath
     $installed = OperationReport $installPath 'install' "$Checkpoint-install" $old
     $oldReceipt = VerifyInstalled $old $installed "$Checkpoint-installed" @('desktop', 'start_menu')
-    Save "$Checkpoint.before.json" (ProductSnapshot)
+    $baseline = ProductSnapshot
+    Save "$Checkpoint.before.json" $baseline
     $reportPath = Join-Path $script:RunRoot "$Checkpoint-upgrade.report.json"
     InvokeProcess $new.setup @('--silent', '--operation', 'upgrade', '--install-dir', $script:InstallRoot, '--engine-fault', $Checkpoint, '--report', $reportPath) "$Checkpoint-upgrade" $reportPath -ExpectedExit 4
     $report = OperationReport $reportPath 'upgrade' "$Checkpoint-upgrade" $new 'Unknown' 4
@@ -534,7 +641,32 @@ function UnknownUpgradeFixture([ValidateSet('after-commit', 'rollback')][string]
         DiagnoseReadOnly $report 'rollback-diagnose' 'NeedsReview'
         RejectOperation $new 'upgrade' 'rollback-reject-reentry' '(?i)(marker|recover|incomplete|unfinished|pending|not finalized|not finalised)'
         AssertFiles $script:InstallRoot $sentinels
-        Save 'rollback.retained.json' @{ status = 'EXPECTED_UNKNOWN_SCENE_RETAINED'; app_id = $script:AppId; install_dir = $script:InstallRoot; marker = $marker; marker_sha256 = Hash $marker; backup = @(Snapshot $backup); recovery = Json $recovery; resources = ProductSnapshot; reason = 'A deliberately incomplete recovery is retained for diagnosis. No automatic cleanup, retry or marker deletion is authorized by this harness.' }
+        $retained = ProductSnapshot
+        Save 'rollback.retained.json' @{ status = 'EXPECTED_UNKNOWN_SCENE_RETAINED'; app_id = $script:AppId; install_dir = $script:InstallRoot; marker = $marker; marker_sha256 = Hash $marker; backup = @(Snapshot $backup); recovery = Json $recovery; resources = $retained; reason = 'Snapshot of the deliberately incomplete rollback before any requested fixture recovery.' }
+        if ($RecoverRetainedScene) {
+            $original = Inside $report.session_dir $script:RunRoot
+            $evidence = @(Snapshot $original) | ConvertTo-Json -Depth 20 -Compress
+            foreach ($mode in 'check', 'apply') {
+                $name = "rollback-recovery-$mode"
+                $output = Join-Path $script:RunRoot "$name.report.json"
+                $arguments = @('--silent', '--operation', 'recover', '--install-dir', $script:InstallRoot, '--recovery-session', $original, '--report', $output)
+                if ($mode -eq 'apply') { $arguments += '--recovery-apply' }
+                InvokeProcess $new.setup $arguments $name $output
+                $task = Json $output
+                Require ($task.result -ceq 'Succeeded' -and $task.coordinator_exit_code -eq 0) "Failed recovery $mode"
+                $proof = Json (Join-Path (Inside $task.session_dir $script:RunRoot) 'recovery-report.json')
+                Require ($proof.verified -eq $true -and $proof.original_task_id -ceq $report.task_id -and $proof.decision -ceq 'rollback' -and $proof.applied -eq ($mode -eq 'apply')) "Incorrect recovery evidence for $mode"
+                if ($mode -eq 'check') {
+                    AssertUnchanged $retained $name
+                    Require ((@(Snapshot $original) | ConvertTo-Json -Depth 20 -Compress) -ceq $evidence) 'Recovery check changed original session'
+                }
+            }
+            AssertUnchanged $baseline 'rollback-recovered'
+            UninstallRegistered $old 'rollback-uninstall'
+            AssertFiles $script:InstallRoot $sentinels -Exact
+            Require (-not (Test-Path -LiteralPath $script:DesktopPath) -and -not (Test-Path -LiteralPath $script:StartMenuPath)) 'Recovered fixture shortcuts remain'
+            $summary.recovered_retained_scene = $true
+        }
     }
 }
 
@@ -597,13 +729,22 @@ try {
 
     $retired = Join-Path $script:InstallRoot 'retired-user.txt'; [IO.File]::AppendAllText($retired, 'Preserved user edit', $script:Utf8); $retiredRecord = FileRecord $retired
     $desktopHash = ModifyShortcut $script:DesktopPath 'unselected'
+    # An independently chosen timestamp detects a rewrite even if file contents match.
+    $unchanged = Inside (Join-Path $script:InstallRoot 'unchanged.txt') $script:InstallRoot
+    [IO.File]::SetLastWriteTimeUtc($unchanged, [DateTime]::new(2001, 2, 3, 4, 5, 6, [DateTimeKind]::Utc))
+    $beforeWrite = [IO.File]::GetLastWriteTimeUtc($unchanged)
     RecoverableUpgradeFault $b 'upgrade-before-commit' 'before-commit' @('--desktop-shortcut', 'false', '--start-menu-shortcut', 'true')
+    $rollbackWrite = [IO.File]::GetLastWriteTimeUtc($unchanged)
+    Require ($rollbackWrite -eq $beforeWrite) 'Failed upgrade rewrote an unchanged file'
     $summary.completed_cases += 'upgrade-before-commit-restores-a'
     $receiptBeforeHash = Hash (Join-Path $script:InstallRoot '.avelin-receipt.json'); Save 'upgrade.before.json' (ProductSnapshot)
     $upgradePath = Join-Path $script:RunRoot 'upgrade-b.report.json'
     InvokeProcess $b.setup @('--silent', '--operation', 'upgrade', '--install-dir', $script:InstallRoot, '--desktop-shortcut', 'false', '--start-menu-shortcut', 'true', '--report', $upgradePath) 'upgrade-b' $upgradePath
     $upgraded = OperationReport $upgradePath 'upgrade' 'upgrade-b' $b
     $receiptB = VerifyInstalled $b $upgraded 'upgraded-b' @('start_menu')
+    $afterWrite = [IO.File]::GetLastWriteTimeUtc($unchanged)
+    Save 'upgrade.reuse.json' @{ path = 'unchanged.txt'; before_utc = $beforeWrite; after_rollback_utc = $rollbackWrite; after_upgrade_utc = $afterWrite }
+    Require ($afterWrite -eq $beforeWrite) 'Successful upgrade rewrote an unchanged file'
     Require ($receiptB.installation_id -ceq $receiptA.installation_id -and $receiptB.previous_commit_id -ceq $receiptA.commit_id -and $receiptB.commit_id -cne $receiptA.commit_id -and $receiptB.task_id -cne $receiptA.task_id) 'Upgrade lineage differs'
     $upgradePlan = (Json (Join-Path $upgraded.session_dir 'install-plan.json')).upgrade
     Require ($upgradePlan.previous_receipt_sha256 -ceq $receiptBeforeHash -and $upgradePlan.previous_manifest_sha256 -ceq $a.manifest_sha256 -and $upgradePlan.installation_id -ceq $receiptA.installation_id) 'Upgrade did not bind old receipt/package/installation'

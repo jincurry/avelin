@@ -7,7 +7,7 @@
 | `model.schema.json` | 引用 `#/$defs/Manifest`、`#/$defs/InstallPlan`、`#/$defs/Receipt`、`#/$defs/ShortcutRecord`、`#/$defs/UpgradePlan`、`#/$defs/UpgradeDiff` |
 | `protocol.schema.json` | 引用 `#/$defs/TaskCommand`、`#/$defs/TaskSnapshot`、`#/$defs/TaskResponse`、`#/$defs/BackendEvent` |
 | `presentation.schema.json` | 可直接验证 `Manifest.presentation` |
-| `updates.schema.json` | HTTPS 完整包更新 feed；摘要不是发布者签名 |
+| `updates.schema.json` | Windows HTTPS 更新 feed，v1 为完整包，v2 增加差分补丁 |
 | `examples/*.json` | 最小模型、命令、快照与事件样例 |
 | `presentation.example.json` | 默认模板及部分语言覆盖示例 |
 
@@ -18,6 +18,8 @@ JSON Schema 只验证结构和可表达的字段约束。Windows 路径、PNG �
 schema 2 增加可省略的 `Manifest.prerequisites`、`Manifest.updates` 和 Manifest / InstallPlan / Receipt 的 `install_scope`。默认空要求、无更新源、`current_user`，序列化时省略默认值，旧字节与摘要兼容；schema 1 不接受全用户范围、非空前置要求或更新配置。新字段不是旧运行时的兼容承诺。
 
 `prerequisites` 最多三项，每个 `kind` 只能出现一次；VC++/WebView2 四段数字，.NET Desktop 三段数字且匹配相同 major.minor。重复类型、真实注册信息和详细版本语义仍由 Rust 验证。`updates.feed_url` 绑定 HTTPS 元数据源，`channel` 默认为 `stable`。更新 feed 的版本优先级、平台、产品、跳转链、文件大小及真实 Setup 内容还须执行校验。
+
+更新 feed 独立版本化。v1 省略 `delta`，v2 要求提供 `delta` 且保留完整包字段。`delta.from_version` 和 `delta.base_sha256` 绑定旧版本及[差分基准流](../architecture.md#包装和执行边界)，`delta.url`、`delta.size`、`delta.sha256` 描述补丁。顶层 `size` 和 `sha256` 始终约束最终 Setup，包括从补丁重建的文件。旧版客户端不识别 v2。校验本地补丁时需另行确认 feed 来源可信。
 
 `examples/windows-manifest.json` 展示这些新字段；`examples/update-release.json` 只作结构演示，地址和摘要不能用于真实下载。全用户范围的 Program Files、管理员令牌、HKLM 与公共快捷方式归属由执行层核验，单独填写 `all_users` 不授予机器级写权限。使用和发布规则见[Windows 部署指南](../windows-deployment.md)。
 
@@ -42,7 +44,7 @@ JSON Schema 分别限制两个版本：schema 1 不接受实际组件目录、�
 
 `operation: modify` 仅接受 schema 2，复用 `upgrade` 字段承载原安装上下文；它要求同一完整 manifest、相同版本与 backend、原状态快照及发生变化的选集，不能有文件替换差异。未变化组件保留其实际修改或缺失状态。`upgrade` 仍要求更高版本，不能携带 modify 快照；repair/recover/uninstall 不能借此改变选集。
 
-UI `start` 命令新增可省略的 `selected_components`、`operation` 和 `migration_confirmed`；旧命令仍可读取。这里只是用户意图，coordinator 必须验证允许的操作、旧版迁移确认、安装身份与选集，然后冻结为 plan。原生完整载荷的二进制版本仍为 1，按完整 manifest 顺序校验，不能用选集重新解释载荷偏移。
+UI `start` 命令新增可省略的 `selected_components`、`operation` 和 `migration_confirmed`，旧命令仍可读取。coordinator 验证允许的操作、旧版迁移确认、安装身份与选集，然后冻结为 plan。原生载荷版本独立于 JSON schema。P001 与 P002 都按完整 manifest 顺序校验，不能用选集重新解释载荷偏移。压缩与去重不改变 plan 的逻辑字节统计。
 
 ## 原有模型与验收
 

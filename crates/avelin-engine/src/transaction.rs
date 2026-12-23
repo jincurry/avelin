@@ -107,6 +107,9 @@ struct Inventory {
     schema_version: u32,
     task_id: String,
     backup: Vec<Resource>,
+    // Older coordinators request complete replacement and omit this field.
+    #[serde(default)]
+    reused: Vec<Resource>,
     preserved: Vec<Resource>,
     registration: Registration,
 }
@@ -126,12 +129,42 @@ struct Prepared {
     stage: Vec<Staged>,
     backup: Vec<Backup>,
     preserved: Vec<Resource>,
+    reused_files: u64,
     registration: Option<Registration>,
     next_registration: Option<Registration>,
     shortcut_evidence: Vec<u8>,
     repair_preserved: Vec<String>,
     absent: Vec<PathBuf>,
     modify_snapshot: Option<crate::ModifySnapshot>,
+}
+
+/// Call only after validate_upgrade binds the exact diff to both receipts.
+/// This is an eligibility list, never evidence of current disk contents.
+/// Machine files require protected ACLs at publication, not just a digest.
+pub(crate) fn reuse_candidates<'a>(
+    plan: &'a avelin_core::InstallPlan,
+    old: &Manifest,
+    new: &'a Manifest,
+) -> Result<BTreeMap<WindowsPath, (&'a str, Option<u64>)>> {
+    let upgrade = plan.upgrade.as_ref().context("missing upgrade plan")?;
+    let mut candidates = BTreeMap::new();
+    if plan.operation == Operation::Upgrade && plan.install_scope.is_current_user() {
+        for file in &upgrade.diff.unchanged {
+            candidates.insert(
+                key(&plan.install_dir.join(&file.path)),
+                (file.sha256.as_str(), Some(file.size)),
+            );
+        }
+        if let Some(hash) = &new.runtime_sha256
+            && old.runtime_sha256.as_ref() == Some(hash)
+        {
+            candidates.insert(
+                key(&plan.install_dir.join(".avelin/avelin-app.exe")),
+                (hash.as_str(), None),
+            );
+        }
+    }
+    Ok(candidates)
 }
 
 fn validate_receipt(
@@ -436,6 +469,8 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
     let mut absent = Vec::new();
     let mut modify_snapshot = None;
     let mut modify_old_paths = BTreeSet::new();
+    let mut reused_paths = BTreeSet::new();
+    let mut reuse_runtime = false;
     let registration = match request.plan.operation {
         Operation::Install => {
             for relative in [RECEIPT_NAME, "uninstall.exe", ".avelin"]
@@ -499,19 +534,37 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
                 Some(&expected),
             )?;
             let mut included = BTreeSet::new();
-            for item in &inventory.backup {
+            for item in inventory.backup.iter().chain(&inventory.reused) {
                 ensure!(
                     included.insert(key(&item.path))
                         && allowed
                             .get(&key(&item.path))
                             .is_some_and(|(_, hash)| hash.eq_ignore_ascii_case(&item.sha256)),
-                    "upgrade backup contains an unowned or duplicate resource"
+                    "upgrade inventory contains an unowned or duplicate resource"
                 );
-                confirm(&item.path, &item.sha256)?;
                 ensure!(
                     fs::metadata(&item.path)?.len() == item.size,
-                    "upgrade backup size changed"
+                    "upgrade resource size changed"
                 );
+            }
+            let candidates = reuse_candidates(request.plan, &old, request.manifest)?;
+            for item in &inventory.reused {
+                let name = key(&item.path);
+                let (hash, size) = candidates
+                    .get(&name)
+                    .context("upgrade can only reuse unchanged selected files or runtime")?;
+                ensure!(item.sha256 == *hash, "reused upgrade digest mismatch");
+                if let Some(size) = size {
+                    ensure!(item.size == *size, "reused payload size mismatch");
+                    reused_paths.insert(name);
+                } else {
+                    let length = match request.payload.context("upgrade payload missing")? {
+                        Payload::Memory(data) => data.runtime.len() as u64,
+                        Payload::Indexed(archive) => archive.runtime_length(),
+                    };
+                    ensure!(item.size == length, "reused runtime size mismatch");
+                    reuse_runtime = true;
+                }
             }
             let mut preserved_keys = BTreeSet::new();
             for item in &inventory.preserved {
@@ -547,7 +600,7 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
             ] {
                 ensure!(
                     included.contains(&key(&root.join(relative))),
-                    "upgrade requires every internal component backup"
+                    "upgrade requires every internal component"
                 );
             }
             for path in request
@@ -565,6 +618,7 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
             }
             backup_resources = inventory.backup;
             preserved = inventory.preserved;
+            preserved.extend(inventory.reused);
             Some(expected)
         }
         Operation::Modify => {
@@ -814,6 +868,7 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
             let path_key = WindowsPath::new(&file.path);
             if !selected_paths.contains(&path_key)
                 || (modifying && modify_old_paths.contains(&path_key))
+                || (!reused_paths.is_empty() && reused_paths.contains(&key(&root.join(&file.path))))
             {
                 continue;
             }
@@ -828,7 +883,7 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
             )?;
             observer.progress("preparing", 0, request.plan.payload_file_count)?;
         }
-        if !modifying {
+        if !modifying && !reuse_runtime {
             stage_entry(
                 None,
                 "runtime.exe",
@@ -1017,6 +1072,7 @@ fn prepare(request: &EngineRequest<'_>, observer: &mut impl EngineObserver) -> R
         stage,
         backup,
         preserved,
+        reused_files: reused_paths.len() as u64,
         registration,
         next_registration,
         shortcut_evidence: shortcut_evidence.into_bytes(),
@@ -1136,8 +1192,13 @@ impl Transaction<'_> {
         Ok(())
     }
     fn confirm_untouched(&self) -> Result<()> {
+        confirm_batch(
+            self.prepared
+                .preserved
+                .iter()
+                .map(|item| (item.path.as_path(), item)),
+        )?;
         for item in &self.prepared.preserved {
-            confirm(&item.path, &item.sha256)?;
             ensure!(
                 fs::metadata(&item.path)?.len() == item.size,
                 "preserved resource size changed"
@@ -1199,7 +1260,7 @@ impl Transaction<'_> {
                 return Err(Cancelled.into());
             }
         }
-        let mut current = 0;
+        let mut current = self.prepared.reused_files;
         if self.request.plan.operation == Operation::Uninstall {
             current = total;
             observer.progress("running", current, total)?;
@@ -1267,12 +1328,7 @@ impl Transaction<'_> {
             "verified",
         )?;
         self.fault("after-registration")?;
-        confirm_batch(
-            self.created
-                .iter()
-                .chain(&self.prepared.preserved)
-                .map(|item| (item.path.as_path(), item)),
-        )?;
+        confirm_batch(self.created.iter().map(|item| (item.path.as_path(), item)))?;
         if !self.removed.is_empty() {
             let created_paths: BTreeSet<_> = self.created.iter().map(|v| key(&v.path)).collect();
             for index in &self.removed {
@@ -1288,12 +1344,12 @@ impl Transaction<'_> {
                 &self.prepared.shortcut_evidence,
             )?;
         }
-        self.confirm_untouched()?;
         self.fault("before-commit")?;
         observer.progress("finalizing", total, total)?;
         if observer.checkpoint()? {
             return Err(Cancelled.into());
         }
+        self.confirm_untouched()?;
         if self.request.plan.operation != Operation::Uninstall {
             if let Some(receipt) = self
                 .prepared
@@ -1423,9 +1479,6 @@ impl Transaction<'_> {
         }
         for item in &self.prepared.backup {
             confirm(&item.resource.path, &item.resource.sha256)?;
-        }
-        for item in &self.prepared.preserved {
-            confirm(&item.path, &item.sha256)?;
         }
         self.confirm_untouched()?;
         system::verify_registration(
@@ -1991,6 +2044,27 @@ mod tests {
             runtime: b"runtime",
             files: vec![b"payload"],
         }
+    }
+    // Exercise the new coordinator's exact reuse request. The existing
+    // upgrade_inputs fixtures intentionally keep the legacy full inventory.
+    fn request_reuse(fixture: &Fixture, session: &Path, names: &[&str]) {
+        let path = session.join("upgrade-resources.json");
+        let mut inventory: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let backup = inventory["backup"].as_array_mut().unwrap();
+        let mut reused = Vec::new();
+        for name in names {
+            let destination = fixture.root.join(name);
+            let index = backup
+                .iter()
+                .position(|item| {
+                    key(Path::new(item["path"].as_str().unwrap())) == key(&destination)
+                })
+                .unwrap();
+            reused.push(backup.remove(index));
+        }
+        inventory["reused"] = reused.into();
+        fs::write(path, serde_json::to_vec_pretty(&inventory).unwrap()).unwrap();
     }
     fn component_fixture(selection: &[&str]) -> (Fixture, NativePayload<'static>) {
         let mut fixture = Fixture::new();
@@ -3289,6 +3363,201 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn incremental_upgrade_leaves_locked_unchanged_files_in_place_and_fills_missing_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (fixture, mut payload) = component_fixture(&["core", "alpha"]);
+        let install = fixture.session("install");
+        execute(
+            fixture.request(&install, &payload),
+            &mut Observer::default(),
+        )
+        .unwrap();
+        let settings = fixture.root.join("settings.txt");
+        fs::remove_file(&settings).unwrap();
+        let mut next = fixture.manifest.clone();
+        next.app_version = "2.0.0".into();
+        next.files[2].sha256 = hash_bytes(b"newer");
+        payload.files[2] = b"newer";
+        let session = fixture.session("upgrade");
+        let (plan, receipt) = fixture.upgrade_inputs(&session, &next);
+        let names = ["entry.txt", ".avelin/avelin-app.exe"];
+        request_reuse(&fixture, &session, &names);
+        let pins = names.map(|name| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(fixture.root.join(name))
+                .unwrap()
+        });
+        let mut request = fixture.request(&session, &payload);
+        request.manifest = &next;
+        request.plan = &plan;
+        request.receipt = &receipt;
+        let outcome = execute(request, &mut Observer::default()).unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", outcome.detail);
+        drop(pins);
+        assert_eq!(fs::read(settings).unwrap(), b"settings");
+        assert_eq!(fs::read(fixture.root.join("alpha.txt")).unwrap(), b"newer");
+        assert!(!fixture.root.join("beta.txt").exists());
+        assert!(!session.join("staging/runtime.exe").exists());
+        assert!(!session.join("staging/payload-000000").exists());
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&fs::read(session.join("engine-recovery.json")).unwrap())
+                .unwrap();
+        for name in names {
+            let expected = key(&fixture.root.join(name));
+            for section in ["stage", "backup"] {
+                assert!(
+                    evidence[section]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(
+                            |item| key(Path::new(item["resource"]["path"].as_str().unwrap()))
+                                != expected
+                        )
+                );
+            }
+            assert!(
+                evidence["preserved"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| key(Path::new(item["path"].as_str().unwrap())) == expected)
+            );
+        }
+        let committed: Receipt =
+            serde_json::from_slice(&read(&fixture.root.join(RECEIPT_NAME)).unwrap()).unwrap();
+        assert_eq!(committed.files, receipt.files);
+        assert_eq!(committed.commit_id, receipt.commit_id);
+    }
+
+    #[test]
+    fn incremental_upgrade_rejects_ineligible_or_changed_reuse_before_mutation() {
+        let fixture = Fixture::new();
+        let install = fixture.session("install");
+        execute(
+            fixture.request(&install, &payload()),
+            &mut Observer::default(),
+        )
+        .unwrap();
+        let original = read(&fixture.root.join(RECEIPT_NAME)).unwrap();
+        for scenario in ["replaced", "worker", "runtime", "size", "edited"] {
+            let mut next = fixture.manifest.clone();
+            next.app_version = "2.0.0".into();
+            let mut data = payload();
+            let name = match scenario {
+                "replaced" => {
+                    next.files[0].sha256 = hash_bytes(b"updated");
+                    data.files[0] = b"updated";
+                    "entry.txt"
+                }
+                "worker" => "uninstall.exe",
+                "runtime" => {
+                    next.runtime_sha256 = Some(hash_bytes(b"runtime2"));
+                    data.runtime = b"runtime2";
+                    ".avelin/avelin-app.exe"
+                }
+                _ => "entry.txt",
+            };
+            let session = fixture.session(scenario);
+            let (plan, receipt) = fixture.upgrade_inputs(&session, &next);
+            request_reuse(&fixture, &session, &[name]);
+            if scenario == "edited" {
+                fs::write(fixture.root.join(name), b"changed").unwrap();
+            } else if scenario == "size" {
+                let path = session.join("upgrade-resources.json");
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&read(&path).unwrap()).unwrap();
+                value["reused"][0]["size"] = 8.into();
+                fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+            }
+            let mut request = fixture.request(&session, &data);
+            request.manifest = &next;
+            request.plan = &plan;
+            request.receipt = &receipt;
+            assert!(
+                execute(request, &mut Observer::default()).is_err(),
+                "{scenario}"
+            );
+            assert!(!fixture.root.join(MARKER).exists());
+            assert!(!session.join("staging").exists());
+            assert_eq!(read(&fixture.root.join(RECEIPT_NAME)).unwrap(), original);
+        }
+        assert_eq!(read(&fixture.root.join("entry.txt")).unwrap(), b"changed");
+    }
+
+    #[test]
+    fn incremental_upgrade_recovery_verifies_reused_files_before_rollback_or_commit_confirmation() {
+        for committed in [false, true] {
+            let fixture = Fixture::new();
+            let mut data = payload();
+            let install = fixture.session("install");
+            execute(fixture.request(&install, &data), &mut Observer::default()).unwrap();
+            let original = read(&fixture.root.join(RECEIPT_NAME)).unwrap();
+            let mut next = fixture.manifest.clone();
+            next.app_version = "2.0.0".into();
+            next.files.push(FileResource {
+                path: "new.txt".into(),
+                size: 3,
+                sha256: hash_bytes(b"new"),
+                component_id: None,
+            });
+            data.files.push(b"new");
+            let session = fixture.session("upgrade");
+            let (plan, receipt) = fixture.upgrade_inputs(&session, &next);
+            request_reuse(&fixture, &session, &["entry.txt", ".avelin/avelin-app.exe"]);
+            fixture.persistent_identity(&session, &plan, false);
+            let mut request = fixture.request(&session, &data);
+            request.manifest = &next;
+            request.plan = &plan;
+            request.receipt = &receipt;
+            request.fault_point = Some(if committed {
+                "after-commit"
+            } else {
+                "rollback"
+            });
+            let outcome = execute(request, &mut Observer::default()).unwrap();
+            assert_eq!(outcome.exit_code, 4, "{}", outcome.detail);
+            let apply = || crate::RecoveryRequest {
+                manifest: &next,
+                target: &fixture.root,
+                session: &session,
+                user_sid: &fixture.plan.user_sid,
+                apply: true,
+            };
+            let entry = fixture.root.join("entry.txt");
+            fs::write(&entry, b"changed").unwrap();
+            assert!(crate::recover(apply(), &mut Observer::default()).is_err());
+            assert_eq!(read(&entry).unwrap(), b"changed");
+            assert_eq!(read(&fixture.root.join("new.txt")).unwrap(), b"new");
+            fs::write(&entry, b"payload").unwrap();
+            let report = crate::recover(apply(), &mut Observer::default()).unwrap();
+            assert_eq!(
+                report.decision,
+                if committed {
+                    "confirm_committed"
+                } else {
+                    "rollback"
+                }
+            );
+            assert_eq!(fixture.root.join("new.txt").exists(), committed);
+            assert_eq!(
+                read(&fixture.root.join(RECEIPT_NAME)).unwrap() == original,
+                !committed
+            );
+            assert_eq!(read(&entry).unwrap(), b"payload");
+            assert!(!fixture.root.join(MARKER).exists());
+            assert_eq!(
+                crate::recover(apply(), &mut Observer::default())
+                    .unwrap()
+                    .decision,
+                "already_recovered"
+            );
+        }
+    }
+
     #[test]
     fn upgrade_failure_restores_exact_previous_bytes_and_registration() {
         for fault in ["before-registration", "after-registration", "before-commit"] {

@@ -60,7 +60,7 @@ paths = ["MyApp.exe"]
 
 以上最小例子只有一个 EXE；真实目录的每个文件都需要归属。当前 `init` 会把扫描到的全部文件加入 `core.paths`。只有 `core` 时不显示组件选择区。需要选装时，将文件从 `core` 拆出并定义 `[[components]]`，见[可选组件使用指南](optional-components.md)与[通用示例](../examples/components/README.md)。旧 schema 1 配置仍受支持。
 
-需要运行库前置检查、HTTPS 完整包更新或全用户安装时，在 schema 2 中分别添加 `[[prerequisites]]`、`[updates]`、`install.scope = "all_users"`。按应用实际需求配置，省略时保持当前用户离线安装。字段与完整示例见[Windows 部署指南](windows-deployment.md)。
+需要运行库前置检查、HTTPS 更新或全用户安装时，在 schema 2 中分别添加 `[[prerequisites]]`、`[updates]`、`install.scope = "all_users"`。按应用实际需求配置，省略时保持当前用户离线安装。字段与完整示例见[Windows 部署指南](windows-deployment.md)。
 
 组件能力需要当前源码构建的配套工具，已发布的 `v0.1.0-preview.1` 二进制尚不支持。
 
@@ -78,7 +78,7 @@ paths = ["MyApp.exe"]
 
 CLI 同目录已有 runtime 和 worker 时，可以省略 `--runtime` 和 `--rust-worker`。
 
-当前原生载荷不压缩。包读取仍限制每层嵌入区域不超过 1 GiB，其中包括安装执行组件、runtime、应用文件和清单开销；这不是允许应用文件单独占满 1 GiB 的承诺。超限会拒绝构包。
+默认构建 P002，自动压缩并去重，无需修改 TOML。查看构建输出的 `payload` 可核对压缩和去重结果。需要旧格式时加 `--legacy-payload`。原始载荷和每层嵌入区域各限 1 GiB，应用文件还需给运行时、组件和清单留出空间。详见[载荷格式与统计](cli.md#载荷格式与统计)。
 
 每次使用新的输出路径。最终向应用用户分发 Setup；backend、manifest 等构建副产物留作核验。第三方声明及发行材料按[维护与发布](releasing.md)处理。
 
@@ -91,7 +91,9 @@ CLI 同目录已有 runtime 和 worker 时，可以省略 `--runtime` 和 `--rus
 & '<新版Setup.exe>' --silent --operation upgrade --install-dir '<原安装目录>' --report '<报告路径>'
 ```
 
-升级保持产品 ID、当前用户和安装目录，使用更高的 SemVer 版本。安装后核对入口、快捷方式并按产品业务验证功能。卸载使用 Windows 已登记入口，并核对数据保留。应用目录外的数据兼容性由应用负责。
+升级保持产品 ID、安装范围、归属和安装目录，使用更高的 SemVer 版本。当前用户安装会自动复用未变文件，直接运行新版完整包也能生效。要同时减少网络传输量，按[差分更新步骤](windows-deployment.md#发布差分更新)发布补丁。
+
+安装后核对入口、快捷方式并按产品业务验证功能。卸载使用 Windows 已登记入口，并核对数据保留。应用目录外的数据兼容性由应用负责。
 
 当前仅支持 Rust 安装之间的升级。旧版非 Rust 安装需使用原卸载入口卸载，再安装新包；请先处理原应用的数据保留要求。
 

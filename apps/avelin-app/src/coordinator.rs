@@ -1632,7 +1632,15 @@ fn run(
         for item in &previous.backup {
             resources::confirm_owned_hash(&item.path, &item.sha256)?;
         }
-        let inventory = json!({"schema_version":1,"task_id":task,"backup":previous.backup,"preserved":previous.preserved,"registration":previous.registration});
+        let mut inventory = json!({"schema_version":1,"task_id":task,"backup":previous.backup,"preserved":previous.preserved,"registration":previous.registration});
+        if !previous.reused.is_empty() || previous.reused_runtime.is_some() {
+            let reused: Vec<_> = previous
+                .reused
+                .iter()
+                .chain(&previous.reused_runtime)
+                .collect();
+            inventory["reused"] = serde_json::to_value(reused)?;
+        }
         _upgrade_inputs.push(execution_files::create_file(
             &execution_directory,
             "upgrade-resources.json",
@@ -2105,9 +2113,19 @@ fn run(
                 )
             };
         }
-        let upgrade_evidence = previous.as_ref().map(|previous| json!({"previous_version":previous.manifest.app_version,"new_version":manifest.app_version,
+        let mut upgrade_evidence = previous.as_ref().map(|previous| json!({"previous_version":previous.manifest.app_version,"new_version":manifest.app_version,
             "installation_id":receipt.installation_id,"previous_commit_id":previous.receipt.commit_id,"commit_id":receipt.commit_id,
             "journal":session.join("upgrade-journal.jsonl"),"backup":session.join("backup"),"marker":target.join(crate::upgrade::MARKER)}));
+        if args.operation == Operation::Upgrade
+            && result == TaskResult::Succeeded
+            && let (Some(evidence), Some(previous)) = (&mut upgrade_evidence, &previous)
+        {
+            // A subset of the validated selected payload. The runtime is
+            // separate, just as it is in payload_file_count / payload_bytes.
+            evidence["reused_files"] = json!(previous.reused.len());
+            evidence["reused_bytes"] = json!(previous.reused.iter().map(|r| r.size).sum::<u64>());
+            evidence["reused_runtime"] = json!(previous.reused_runtime.is_some());
+        }
         let maintenance_status = if result == TaskResult::Succeeded {
             match args.operation {
                 Operation::Modify => Some("ComponentsChanged"),

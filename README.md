@@ -15,19 +15,19 @@ macOS 向导安装到当前用户的 `~/Applications`，可升级、修复、恢
 
 ## Windows 能力
 
-- 配置初始化、资源与载荷检查、单 EXE 构建。
+- 配置初始化、资源检查、单 EXE 构建，默认分块压缩与文件内容去重。
 - 中英界面、浅深主题、PNG 品牌图标与文案覆盖。
-- 当前用户或全用户安装、明确的管理员提权、完整包升级、按资源归属卸载。
+- 当前用户或全用户安装、明确的管理员提权、按资源归属卸载。当前用户升级会复用校验通过的未变文件。
 - 桌面/开始菜单快捷方式、显式静默入口、成功后手动启动。
 - 安装取消、任务日志、安装记录、结果核验和只读诊断。
 - Rust 中断事务的显式恢复；同版本修复缺失资源，默认保留修改内容。
 - 可选组件清单、按组件部署、升级继承选择、同版本增删组件。
 - 系统“更改”维护入口；运行应用/文件占用提示，关闭后重新检查。
-- 应用前置运行库检测；发布者配置的 HTTPS 版本发现、完整包校验下载与升级入口。
+- 应用前置运行库检测、HTTPS 版本检查、可选差分下载与完整包回退。
 - 卸载保留未知用户文件和已修改的受管资源。
 - `build` 使用原生 Rust worker 构包和部署，工具链只需 Windows x64 组件。
 
-Windows CLI、GUI runtime 和 Rust worker 均面向 Windows x64。全用户安装、运行库检测和在线更新按应用配置开启，详见[Windows 部署指南](docs/windows-deployment.md)。尚未提供服务/驱动、差分包或后台无人确认的自动安装。恢复边界见[兼容约定](docs/compatibility.md)。
+Windows CLI、GUI runtime 和 Rust worker 均面向 Windows x64。全用户安装、运行库检测和在线更新按应用配置开启，详见[Windows 部署指南](docs/windows-deployment.md)。差分下载会先重建并校验完整 Setup，安装前仍需确认。尚未提供服务、驱动或后台自动安装。恢复边界见[兼容约定](docs/compatibility.md)。
 
 ## 下载预览工具包
 
@@ -84,7 +84,7 @@ avelin-cli check --config ./MyInstaller/avelin.toml
   --output ./MyInstaller/output/MyApp-Rust-Setup.exe
 ```
 
-原生载荷目前不压缩，沿用 1 GiB 嵌入区域上限；需为 worker、runtime 和清单留出空间。组件定位、构包与使用步骤见[接入指南](docs/getting-started.md)和 [CLI 参数](docs/cli.md)。
+当前源码默认构建 P002 载荷，按块选择 zlib 压缩或原样保存，相同文件内容只存一次。旧格式可加 `--legacy-payload`。原始载荷和每层嵌入区域仍各限 1 GiB。构建统计与容量计算见 [CLI 参数](docs/cli.md#载荷格式与统计)，增量发布示例见[Windows 部署指南](docs/windows-deployment.md#发布差分更新)。
 
 ## 代码结构
 
@@ -107,7 +107,7 @@ avelin-cli check --config ./MyInstaller/avelin.toml
 
 ## 项目状态
 
-当前源码仅保留 Rust 引擎，安装、升级、组件更改、卸载、恢复和修复共用同一条执行链。验收范围与复现入口见[开发指南](docs/development.md#rust-引擎真实进程验收)。性能、签名和独立环境验证不在本轮范围。请使用新测试产品 ID 和目录验证自己的应用。
+当前源码仅保留 Rust 引擎，安装、升级、组件更改、卸载、恢复和修复共用同一条执行链。[开发指南](docs/development.md)提供本机性能对照方法与验收入口。请使用新测试产品 ID 和目录验证自己的应用，按交付要求另行验证签名和目标环境。
 
 个人环境报告、历史内部评审、原型和生成产物不进入源码提交。当前不承诺长期稳定 API 或任意历史包兼容，具体行为以公开契约为准。
 

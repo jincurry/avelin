@@ -4,6 +4,8 @@
 //! corruption and binds the downloaded package to that feed; it is not a
 //! publisher signature. This module never executes a downloaded package.
 use anyhow::{Context, Result, ensure};
+mod incremental;
+pub use incremental::{Base, Patch, apply_local, download_using, publish_delta};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -50,11 +52,21 @@ pub struct UpdateRelease {
     pub setup_url: String,
     pub size: u64,
     pub sha256: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "incremental::present_patch"
+    )]
+    pub delta: Option<Patch>,
 }
 
 impl UpdateRelease {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.schema_version == 1, "unsupported update feed schema");
+        match (&self.delta, self.schema_version) {
+            (None, 1) => (),
+            (Some(delta), 2) => delta.validate(self)?,
+            _ => anyhow::bail!("unsupported update feed schema or delta"),
+        }
         crate::safe_id(&self.app_id)?;
         let version = semver::Version::parse(&self.version)?;
         validate_channel(&self.channel)?;
@@ -160,6 +172,7 @@ fn check_with_cancel(
 /// Windows handles prevent pathname replacement and content changes during use.
 #[derive(Debug)]
 pub struct DownloadedUpdate {
+    pub transfer: &'static str,
     pub path: PathBuf,
     pub release: UpdateRelease,
     /// The caller also binds package policy (including install scope) to its
@@ -199,6 +212,7 @@ pub fn release_for_setup(setup: &Path, setup_url: &str, channel: &str) -> Result
     let manifest =
         crate::embedded_manifest(&setup)?.context("Setup has no embedded Avelin package")?;
     let release = UpdateRelease {
+        delta: None,
         schema_version: 1,
         app_id: manifest.app_id,
         version: manifest.app_version,
@@ -231,6 +245,48 @@ fn download_with_cancel(
     release: &UpdateRelease,
     destination: &Path,
     cancel: &AtomicBool,
+) -> Result<DownloadedUpdate> {
+    fetch(transport, release, destination, cancel, None)
+}
+
+fn fetch(
+    transport: &impl Transport,
+    release: &UpdateRelease,
+    destination: &Path,
+    cancel: &AtomicBool,
+    base: Option<Base<'_>>,
+) -> Result<DownloadedUpdate> {
+    if let (Some(delta), Some(base)) = (&release.delta, base) {
+        let result = publish_verified(release, destination, cancel, "delta", |writer, path| {
+            incremental::reconstruct(transport, release, delta, base, writer, path, cancel)
+        });
+        if result.is_ok() || cancel.load(Ordering::Acquire) {
+            return result;
+        }
+    }
+    publish_verified(release, destination, cancel, "full", |writer, _| {
+        let actual_hash = transfer_cancel(
+            transport,
+            &release.setup_url,
+            release.size,
+            Some(release.size),
+            writer,
+            cancel,
+        )?;
+        ensure!(
+            actual_hash.eq_ignore_ascii_case(&release.sha256),
+            "downloaded update SHA-256 mismatch"
+        );
+        Ok(())
+    })
+}
+
+fn publish_verified(
+    release: &UpdateRelease,
+    destination: &Path,
+    cancel: &AtomicBool,
+    transfer: &'static str,
+    fill: impl FnOnce(&mut File, &Path) -> Result<()>,
 ) -> Result<DownloadedUpdate> {
     ensure!(!cancel.load(Ordering::SeqCst), "update download cancelled");
     release.validate()?;
@@ -267,18 +323,7 @@ fn download_with_cancel(
     // On errors, close the non-delete-shared writer before cleanup removes the
     // exact staging file that this operation successfully created.
     let mut writer = opened;
-    let actual_hash = transfer_cancel(
-        transport,
-        &release.setup_url,
-        release.size,
-        Some(release.size),
-        &mut writer,
-        cancel,
-    )?;
-    ensure!(
-        actual_hash.eq_ignore_ascii_case(&release.sha256),
-        "downloaded update SHA-256 mismatch"
-    );
+    fill(&mut writer, &staging)?;
     writer.sync_all()?;
     verify_setup(&staging, &writer, release)?;
     ensure!(!cancel.load(Ordering::SeqCst), "update download cancelled");
@@ -290,6 +335,7 @@ fn download_with_cancel(
     // a digest from an earlier pathname lookup to authorize execution.
     let manifest = verify_setup(&destination, &file, release)?;
     Ok(DownloadedUpdate {
+        transfer,
         path: destination,
         release: release.clone(),
         manifest,
@@ -1048,6 +1094,7 @@ mod tests {
     }
     fn release() -> UpdateRelease {
         UpdateRelease {
+            delta: None,
             schema_version: 1,
             app_id: "com.example.app".into(),
             version: "2.0.0".into(),
@@ -1361,6 +1408,8 @@ mod tests {
                 .any(|entry| entry.path().extension().is_some_and(|ext| ext == "part"))
         );
     }
+
+    mod delta_tests;
 
     #[test]
     fn corrupted_or_non_setup_downloads_never_publish_and_staging_is_removed() {

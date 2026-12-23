@@ -594,6 +594,7 @@ dependencies = [
  "avelin-core",
  "avelin-macos",
  "clap",
+ "memchr",
  "serde",
  "serde_json",
  "toml 0.9.12+spec-1.1.0",
@@ -605,6 +606,7 @@ name = "avelin-core"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "flate2",
  "hex",
  "png 0.18.1",
  "semver",

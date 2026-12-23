@@ -122,6 +122,8 @@ def benchmark(args):
                         cmd += ["--config", config]
                         names = ["stdout.json"]
                         if operation == "build":
+                            if name == "after" and args.legacy_after:
+                                cmd.append("--legacy-payload")
                             cmd += ["--runtime", runtime, "--rust-worker", worker,
                                     "--output", dest / "Setup.exe"]
                             names = ["Setup.exe", "Setup.backend.exe", "Setup.manifest.json"]
@@ -151,6 +153,8 @@ if __name__ == "__main__":
     parser.add_argument("--files", type=int, default=10000)
     parser.add_argument("--mib", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--legacy-after", action="store_true",
+                        help="Compare P001 output with an older CLI that predates packed payloads")
     options = parser.parse_args()
     if os.name != "nt" or not 2 <= options.files <= 10000 or not 1 <= options.mib <= 256 or not 1 <= options.repeats <= 10:
         parser.error("Requires Windows, 2..10000 files, 1..256 MiB and 1..10 repetitions")

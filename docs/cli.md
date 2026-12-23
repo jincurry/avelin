@@ -57,7 +57,25 @@ avelin-cli build --config .\project\avelin.toml `
 
 构建输出 JSON 含 `engine: "rust"`、`setup`、`backend`、`manifest`、`stage`、`signed`、`files`、`runtime_path`、`rust_worker_path` 和 `tool_version`，路径记录实际选用的组件。
 
-原生载荷使用有版本号、长度和摘要约束的未压缩格式。两层 EXE overlay 仍使用现有包边界校验；每层被嵌入内容加 manifest 不得超过 1 GiB，manifest 本身不超过 32 MiB。Rust worker、runtime 和元数据也占用空间，不能把包上限当成纯应用载荷额度。
+### 载荷格式与统计
+
+Windows `build` 默认写入 P002。相同原始长度和 SHA-256 的文件只保存一份内容。小于 1,024 字节的条目直接保存，其他条目按 256 KiB 分块，仅当 zlib 压缩后更小时才保存压缩块。已压缩的资源可能几乎没有收益，块头也占空间。
+
+请配套使用同版本的 CLI、runtime 和 worker。默认构包会检查两个执行组件中的 P002 读取标识，缺少任一标识就停止。标识只用于发现误混用，不验证组件来源。
+
+需要原样存储且不去重的 P001 时，执行 `avelin-cli build --config .\project\avelin.toml --legacy-payload --output .\out\Notes-Legacy-Setup.exe`。该选项只改变载荷格式，不回退 TOML、清单、更新源或引擎版本。
+
+构建 JSON 的 `payload` 对象记录下列统计。
+
+| 字段 | 口径 |
+|---|---|
+| `version` | `2` 为 P002，`1` 为 P001 |
+| `logical_bytes` | runtime 与全部应用文件的原始字节总和，按路径累计，未计格式头 |
+| `stored_bytes` | 内层原生载荷的实际长度，含格式头与引用。完整 Setup 还包含外层 runtime、worker 和清单等 |
+| `compressed_blocks` / `raw_blocks` | P002 压缩块和原样块数。小条目和引用不计入块数 |
+| `deduplicated_files` / `deduplicated_bytes` | 由引用代替的条目数和对应的原始字节数，不能直接当作最终包体节省量 |
+
+压缩和去重不提高容量上限。原始载荷按 `logical_bytes + 32 + 8 × files` 字节计算，包含 P001 头部和每个应用文件的长度字段，合计不得超过 1 GiB。两层 EXE overlay 各自的嵌入内容加 manifest 也不得超过 1 GiB，每份 manifest 不超过 32 MiB。
 
 ### 输出与运行
 
@@ -122,6 +140,8 @@ avelin-cli recover --session '<原任务会话目录>' --setup '<该任务的原
 
 GUI 使用清单选择，同版本原包维护页提供“修复安装 / 更改组件”。旧 schema 1 文件归属迁移若需要确认，GUI 展示映射并额外确认；静默模式显式传入完整组件集合表达迁移意图，不另设迁移开关。文件保护与原包核验仍然生效。配置、路径规则和空间说明见[可选组件](optional-components.md)。
 
+`upgrade` 自动检查本地旧文件。当前用户范围下，同路径、同内容且通过归属校验的普通文件和相同的 runtime 可原地保留。成功报告中的 `upgrade.reused_files` 与 `upgrade.reused_bytes` 只统计复用的应用文件，`upgrade.reused_runtime` 单独表示是否复用运行时。全用户升级为重设访问权限仍完整部署。两种范围都执行原有空间和提交检查。
+
 ## 使用已安装离线载荷维护
 
 `--maintenance` 是 runtime 参数，使用 `--install-dir` 指定的已安装 manifest、receipt、runtime 和完整 worker 载荷，验证后从私有副本维护；不与任意 `--backend` / `--manifest` 组合。GUI 默认发现待恢复任务或进入同版本修复，组件包可切换更改页。静默必须明确选择维护操作，例如：
@@ -145,6 +165,16 @@ avelin-cli update-check --setup .\Application-1.0.0-Setup.exe
 avelin-cli update-check --setup .\Application-1.0.0-Setup.exe --download .\downloads\Application-2.0.0-Setup.exe
 ```
 
-`update-feed` 从最终 Setup 生成 `schema_version: 1` 元数据，默认 `--channel stable`；签名若改变 EXE，须先签名再生成 feed。`update-check` 输出 `available` / `up_to_date`，加 `--download` 且有新版本时输出 `downloaded`。相同或更低优先级版本不会下载。下载核验失败返回非零，不发布可用包或启动进程。
+`update-feed` 默认生成 v1 完整包元数据，通道默认为 `stable`。如需签名，先签最终 Setup。Windows 可同时提供 `--delta-from`、`--delta-url`、`--delta-output`，仅在补丁比完整包小时输出补丁和 v2 feed。旧客户端不能读取 v2，迁移和发布示例见[发布差分更新](windows-deployment.md#发布差分更新)。
+
+`update-check` 输出 `available` 或 `up_to_date`。指定 `--download` 且有新版本时，成功输出 `downloaded`，其中 `transfer` 为 `"delta"`（差分重建）或 `"full"`（完整下载）。相同或更低优先级版本不会下载。最终核验失败返回非零。
+
+使用可信的本地 v2 feed 和补丁离线重建时，执行以下命令。`update-apply` 只生成校验通过的新 Setup，成功输出 `status: "reconstructed"`。失败不会联网回退，也不会覆盖已有输出。
+
+```powershell
+avelin-cli update-apply --setup .\Application-1.0.0-Setup.exe `
+  --feed .\out\stable-v2.json --patch .\out\Application-1-to-2.avdelta `
+  --output .\downloads\Application-2.0.0-Rebuilt.exe
+```
 
 配置新增 `[updates]`、`[[prerequisites]]` 和 `install.scope`，均需 schema 2。完整字段、TLS 与大小限制、静默管理员要求及发布步骤见[Windows 部署指南](windows-deployment.md)。旧省略这些字段的配置保持原行为。

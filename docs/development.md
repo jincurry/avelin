@@ -82,7 +82,7 @@ Copy-Item -LiteralPath 'target/release/nimbus-demo.exe' -Destination $payloadDir
   --output (Join-Path $demoRoot 'Avelin-Sample-Rust-Setup.exe')
 ```
 
-Rust 载荷目前不压缩，包大小限制与开销见 [CLI 契约](cli.md)。保留 Release 产物的配套关系，不将旧工具包中的同名 runtime 与新 worker 任意混用。
+默认构建压缩、去重的 P002 载荷，格式选择与容量计算见 [CLI 契约](cli.md#载荷格式与统计)。保留 Release 产物的配套关系，不将旧工具包中的同名 runtime 与新 worker 任意混用。
 
 这一步只生成包，不启动安装。CLI 输出实际组件路径；Setup 及其 sidecar 文件必须使用新路径，已有文件不会被覆盖。要测试另一个同时存在的产品，使用不同 `app.id`；测试同一产品升级则保持 ID、增加版本并按[兼容约定](compatibility.md)执行。
 
@@ -100,11 +100,15 @@ Rust 载荷目前不压缩，包大小限制与开销见 [CLI 契约](cli.md)。
 python tests/harness/scale/benchmark-windows.py --before target/before --after target/after --tools target/before
 ```
 
+比较仅支持 P001 的旧基线时，在上面的命令添加 `--legacy-after`，令新版 CLI 也生成 P001。若两版采用不同载荷格式，Setup 摘要会变化。评估格式本身的体积差异时，用同一套工具和同一份配置分别执行默认 `build` 和 `build --legacy-payload`，使用不同输出路径，比较 `payload.stored_bytes` 和最终 Setup 的文件长度。
+
 默认覆盖 1,000 条精确路径规则、10,000 个文件和一个 128 MiB 大文件加入口程序。可使用 `--cases rules small large` 选择场景，使用 `--files`、`--mib`、`--repeats` 调整规模。结果在 `target/bench-<随机标识>/results.json`。并行清单检查最多使用 8 个线程，输出保持固定顺序。组装和校验采用分块读写，内存仍会随文件条目数和清单大小增长。
 
 ### 实际安装与卸载
 
 [安装基准](../tests/harness/scale/benchmark-install.ps1) 会在当前用户下运行真实安装器，请使用可信的本机产物。它用待测版 CLI 分别封装两组运行时和引擎，使用新的产品 ID、独立目录和相同的测试文件。不会创建快捷方式。成功安装后核验内容、安装收据和卸载注册，再通过正常卸载流程清理注册，并确认用户文件未被修改。
+
+如有一组运行时和引擎仅支持 P001，给脚本加 `-LegacyPayload`，两组都将使用旧格式。
 
 ```powershell
 $run = Join-Path 'target' ('install-bench-' + [guid]::NewGuid().ToString('N'))
@@ -115,6 +119,18 @@ Get-Content -Raw (Join-Path $run 'results.json') | ConvertFrom-Json | Select-Obj
 默认 `-Files 64 -MiB 128 -Repeats 3`。每轮包含 1 个入口、1 个大文件和 62 个小文件。比较各操作的 `ms` 中位数，计时范围为主进程的实际生命周期。`peak_bytes` 是进程组工作集的离散采样峰值，目标间隔为 50 毫秒，可能漏过瞬时峰值或重复计入共享页。确认每行 `backend_observed` 为真后再比较内存。两种基准都保留证据，默认规模合计约需 20 GiB 空间。仅在确认卸载完成且不再需要复查时清理本次运行目录。若失败，先核对任务报告、注册状态和恢复记录。
 
 安装时先校验整个包和每个条目，再从已固定的文件句柄按需读取。修改组件只暂存新增内容和收据。独立文件复核最多使用 4 个线程，所有安装写入、事务日志落盘和回滚保持有序。大批量文件的中间进度通知可合并，取消检查仍逐文件进行。
+
+### 增量升级对照
+
+[增量基准](../tests/harness/scale/benchmark-delta.ps1) 使用两套独立的 Windows Release 工具，执行真实安装、升级和卸载。每套工具需要同版 CLI、runtime 和 worker。测试仅访问本机，使用独立的当前用户产品 ID，不创建快捷方式。
+
+```powershell
+$run = Join-Path 'target' ('delta-bench-' + [guid]::NewGuid().ToString('N'))
+pwsh -NoProfile -File tests/harness/scale/benchmark-delta.ps1 -Before target/before -After target/after -Sample target/before/nimbus-demo.exe -OutputRoot $run -Repeats 3
+Get-Content -Raw (Join-Path $run 'results.json') | ConvertFrom-Json | Select-Object -ExpandProperty samples
+```
+
+默认样本含一个入口、16 MiB 全零数据、两份相同的 16 MiB 伪随机数据和另一份 16 MiB 伪随机数据。新版本只改变最后一份数据中间的一个字节，并更新版本号。新版 CLI 生成补丁后，脚本校验重建文件与完整 Setup 的 SHA-256 一致，再从重建文件执行升级，并检查原文件时间戳和全部应用文件摘要。分别记录生成补丁、重建和执行升级的耗时。补丁大小取决于版本间的相似度，测得的升级时间不含网络和重建。比较部署时的峰值工作集时沿用上面的进程组采样限制。
 
 ## Rust 引擎真实进程验收
 
@@ -132,7 +148,9 @@ pwsh -NoProfile -File tests/harness/run-rust-engine.ps1 `
 
 覆盖实际构包、安装、取消、部分写入失败、版本/资源冲突拒绝、升级回滚、正常升级、样例启动、按归属卸载和重装。引擎未知结果使用独立产品实例，验证提交后确认丢失、恢复失败、只读诊断和重入拒绝。断言来自独立输入文件及磁盘、COM 快捷方式和注册表观察，不只看退出码或 receipt。
 
-查看输出目录的 `summary.json`、各进程记录、任务报告及资源快照。`PASSED` 只适用于该报告明确运行的用例与候选；失败、超时或未知现场不被强制清理。故意恢复失败的场景会保留文件、备份、事务标记和测试登记，用于诊断；脚本不会删除标记后强行重试。真实 GUI、异常进程中断、物理磁盘耗尽、签名和独立环境须由各自证据确认，不能由此脚本外推。
+查看输出目录的 `summary.json`、进程记录、任务报告和资源快照。通过注册项卸载时，只有预检明确返回 `AVELIN_RESOURCES_IN_USE`、worker 从未启动且产品快照未变，验收脚本才会再检查，最多两次。每次保留独立报告。安装器本身不会自动重试。
+
+故意回滚失败的场景默认保留文件、备份、事务标记和测试登记用于诊断。本机运行时可添加 `-RecoverRetainedScene`，完成全部断言并保存现场快照后，再通过正式恢复入口只读检查、回滚到原版、核对资源并卸载本次测试应用。失败、超时或未知现场不被强制清理。真实 GUI、异常进程中断、物理磁盘耗尽、签名和独立环境须由各自证据确认。
 
 异常进程中断由独立脚本验收：在暂存完成、首个文件发布和完整提交后三个暂停点，分别核验准确进程身份后终止 worker 或协调器，检查存活进程、持久证据、诊断和重入行为。它会保留需要检查的现场及测试登记，不自动恢复或清理：
 

@@ -13,10 +13,11 @@ pub fn build(
     output: &Path,
     runtime: Option<PathBuf>,
     worker: Option<PathBuf>,
+    legacy_payload: bool,
 ) -> Result<()> {
     let (source, manifest) = crate::config::load(config)?;
     let components = crate::components::resolve(runtime, worker)?;
-    let report = build_resolved(&source, manifest, output, &components)?;
+    let report = build_resolved(&source, manifest, output, &components, !legacy_payload)?;
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
@@ -25,6 +26,48 @@ fn verify_hash(path: &Path, expected: &str, label: &str) -> Result<()> {
     ensure!(
         hash_file(path)? == expected,
         "{label} changed while building"
+    );
+    Ok(())
+}
+
+// Scan while hashing the exact staged executable. Include a small overlap so
+// an arbitrary file read boundary cannot split a capability marker.
+fn verify_component(path: &Path, expected: &str, label: &str, packed: bool) -> Result<()> {
+    if !packed {
+        return verify_hash(path, expected, label);
+    }
+    struct Probe {
+        tail: Vec<u8>,
+        found: bool,
+    }
+    impl std::io::Write for Probe {
+        fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+            let marker = avelin_core::native_payload::PACKED_READER.as_bytes();
+            if !self.found {
+                self.tail.extend_from_slice(chunk);
+                self.found = memchr::memmem::find(&self.tail, marker).is_some();
+                let keep = self.tail.len().saturating_sub(marker.len() - 1);
+                self.tail.drain(..keep);
+            }
+            Ok(chunk.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut probe = Probe {
+        tail: Vec::with_capacity(128 * 1024 + 128),
+        found: false,
+    };
+    let digest = avelin_core::copy_hashed(
+        &mut fs::File::open(path)?,
+        &mut probe,
+        &mut vec![0; 128 * 1024],
+    )?;
+    ensure!(digest == expected, "{label} changed while building");
+    ensure!(
+        probe.found,
+        "{label} lacks P002 support. Use the matching developer kit or --legacy-payload for P001 readers"
     );
     Ok(())
 }
@@ -50,6 +93,7 @@ fn build_resolved(
     mut manifest: Manifest,
     output: &Path,
     components: &crate::components::Resolved,
+    packed: bool,
 ) -> Result<serde_json::Value> {
     manifest.runtime_sha256 = Some(hash_file(&components.runtime)?);
     manifest.validate()?;
@@ -84,14 +128,20 @@ fn build_resolved(
     crate::build_output::copy_new_file(&components.runtime, &staged_runtime)?;
     crate::build_output::copy_new_file(&components.worker, &staged_worker)?;
     let runtime_hash = manifest.runtime_sha256.as_deref().unwrap();
-    verify_hash(&staged_runtime, runtime_hash, "runtime")?;
-    verify_hash(&staged_worker, &worker_hash, "Rust worker")?;
+    verify_component(&staged_runtime, runtime_hash, "runtime", packed)?;
+    verify_component(&staged_worker, &worker_hash, "Rust worker", packed)?;
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     let manifest_hash = avelin_core::hash_bytes(&manifest_bytes);
     let staged_metadata = stage.join("manifest.json");
     crate::build_output::write_new_file(&staged_metadata, &manifest_bytes)?;
     let payload = stage.join("payload.bin");
-    avelin_core::native_payload::write_payload(source, &staged_runtime, &manifest, &payload)?;
+    let stats = avelin_core::native_payload::write_with_format(
+        source,
+        &staged_runtime,
+        &manifest,
+        &payload,
+        packed,
+    )?;
     let payload_hash = hash_file(&payload)?;
     let staged_backend = stage.join("backend.exe");
     avelin_core::assemble(&staged_worker, &payload, &manifest, &staged_backend)?;
@@ -126,6 +176,7 @@ fn build_resolved(
     )?;
     Ok(serde_json::json!({
         "engine": "rust", "setup": output, "backend": backend, "manifest": metadata,
+        "payload": stats,
         "stage": stage, "signed": false, "files": manifest.files.len(),
         "runtime_path": components.runtime, "rust_worker_path": components.worker,
         "tool_version": env!("CARGO_PKG_VERSION"),
@@ -186,6 +237,7 @@ mod tests {
                 self.manifest(),
                 &self.0.join("Setup.exe"),
                 &self.components(),
+                false,
             )
         }
     }
@@ -194,6 +246,34 @@ mod tests {
             // This UUID-named root is created exclusively by the fixture.
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn packed_build_requires_paired_readers_even_across_buffer_boundaries() -> Result<()> {
+        let f = Fixture::new();
+        let build = || {
+            build_resolved(
+                &f.0.join("payload"),
+                f.manifest(),
+                &f.0.join("Setup.exe"),
+                &f.components(),
+                true,
+            )
+        };
+        let mut marker = vec![0; 128 * 1024 - 7];
+        marker.extend(avelin_core::native_payload::PACKED_READER.as_bytes());
+        for name in ["runtime.exe", "worker.exe"] {
+            assert!(
+                build()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--legacy-payload")
+            );
+            assert!(!f.0.join("Setup.exe").exists());
+            fs::write(f.0.join(name), &marker)?;
+        }
+        assert_eq!(build()?["payload"]["version"], 2);
+        Ok(())
     }
 
     #[test]

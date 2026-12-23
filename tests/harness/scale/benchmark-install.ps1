@@ -9,6 +9,7 @@ param(
     [Parameter(Mandatory)][string]$After,
     [Parameter(Mandatory)][string]$Sample,
     [Parameter(Mandatory)][string]$OutputRoot,
+    [switch]$LegacyPayload,
     [ValidateRange(1, 10)][int]$Repeats = 3,
     [ValidateRange(2, 10000)][int]$Files = 64,
     [ValidateRange(1, 256)][int]$MiB = 128
@@ -98,7 +99,9 @@ desktop_shortcut = false
 start_menu_shortcut = false
 "@
         $setup = Join-Path $script:CaseRoot 'Setup.exe'
-        InvokeFixtureProcess $script:CliBinary @('build','--config',$config,'--output',$setup,'--runtime',$script:RuntimeBinary,'--rust-worker',$script:WorkerBinary) 'build'
+        $buildArgs = @('build','--config',$config,'--output',$setup,'--runtime',$script:RuntimeBinary,'--rust-worker',$script:WorkerBinary)
+        if ($LegacyPayload) { $buildArgs += '--legacy-payload' }
+        InvokeFixtureProcess $script:CliBinary $buildArgs 'build'
         $manifest = Json (Join-Path $script:CaseRoot 'Setup.manifest.json')
         Require ($manifest.app_id -ceq $script:AppId -and $manifest.files.Count -eq $Files) 'Unexpected package identity or count'
         $installed = Measure-Deployment 'install' $setup $variant $iteration

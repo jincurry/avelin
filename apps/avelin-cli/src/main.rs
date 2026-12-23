@@ -40,6 +40,28 @@ enum Command {
         channel: String,
         #[arg(long)]
         output: PathBuf,
+        /// Windows: create a v2 feed with a patch from this previous Setup.
+        #[cfg(windows)]
+        #[arg(long, requires_all = ["delta_url","delta_output"])]
+        delta_from: Option<PathBuf>,
+        #[cfg(windows)]
+        #[arg(long, requires = "delta_from")]
+        delta_url: Option<String>,
+        #[cfg(windows)]
+        #[arg(long, requires = "delta_from")]
+        delta_output: Option<PathBuf>,
+    },
+    /// Reconstruct a new Windows Setup offline with a trusted local feed and patch.
+    #[cfg(windows)]
+    UpdateApply {
+        #[arg(long)]
+        setup: PathBuf,
+        #[arg(long)]
+        feed: PathBuf,
+        #[arg(long)]
+        patch: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Check an installer’s update feed and optionally download a verified newer package.
     UpdateCheck {
@@ -118,6 +140,10 @@ enum Command {
         /// Rust worker executable; otherwise resolved beside avelin-cli.exe.
         #[arg(long)]
         rust_worker: Option<PathBuf>,
+        /// Windows: write a literal P001 payload for older runtime/worker pairs.
+        #[cfg(windows)]
+        #[arg(long)]
+        legacy_payload: bool,
     },
 }
 fn main() -> Result<()> {
@@ -131,7 +157,33 @@ fn main() -> Result<()> {
             setup_url,
             channel,
             output,
-        } => update::publish(&setup, &setup_url, &channel, &output)?,
+            delta_from,
+            delta_url,
+            delta_output,
+        } => update::publish(
+            &setup,
+            &setup_url,
+            &channel,
+            &output,
+            delta_from
+                .as_deref()
+                .zip(delta_url.as_deref())
+                .zip(delta_output.as_deref())
+                .map(|((base, url), path)| (base, url, path)),
+        )?,
+        #[cfg(windows)]
+        Command::UpdateApply {
+            setup,
+            feed,
+            patch,
+            output,
+        } => {
+            let package = avelin_core::updates::apply_local(&setup, &feed, &patch, &output)?;
+            println!(
+                "{}",
+                serde_json::json!({"status":"reconstructed","setup":package.path,"release":package.release})
+            );
+        }
         #[cfg(windows)]
         Command::UpdateCheck { setup, download } => update::check(&setup, download.as_deref())?,
         #[cfg(windows)]
@@ -236,7 +288,8 @@ fn main() -> Result<()> {
             output,
             runtime,
             rust_worker,
-        } => native_builder::build(&config, &output, runtime, rust_worker)?,
+            legacy_payload,
+        } => native_builder::build(&config, &output, runtime, rust_worker, legacy_payload)?,
         #[cfg(target_os = "macos")]
         Command::Init {
             directory,

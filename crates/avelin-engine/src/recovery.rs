@@ -4,7 +4,10 @@
 use crate::{
     EngineObserver, EngineOutcome, EngineRequest, RecoveryReport, RecoveryRequest,
     owned_files as owned, system,
-    transaction::{Backup, MARKER, Resource, Staged, confirm, digest, inside, key, read, text},
+    transaction::{
+        Backup, MARKER, Resource, Staged, confirm, digest, inside, key, read, reuse_candidates,
+        text,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use avelin_core::{
@@ -590,19 +593,6 @@ fn validate_resources(record: &RecoveryRecord, manifest: &Manifest, session: &Pa
             );
         }
     }
-    if matches!(
-        record.plan.operation,
-        Operation::Install | Operation::Upgrade | Operation::Modify
-    ) {
-        for name in next_files.keys() {
-            if record.plan.operation != Operation::Modify || !previous_files.contains(name) {
-                ensure!(
-                    stages.contains(name),
-                    "recovery omits a selected component deployment"
-                );
-            }
-        }
-    }
     let backup_dir = session.join("backup");
     let mut backups = BTreeSet::new();
     for (index, item) in record.backup.iter().enumerate() {
@@ -617,14 +607,52 @@ fn validate_resources(record: &RecoveryRecord, manifest: &Manifest, session: &Pa
             "backup size mismatch"
         );
     }
-    let mut preserved = BTreeSet::new();
+    let mut preserved = BTreeMap::new();
     for item in &record.preserved {
         let name = check(item)?;
         ensure!(
-            !stages.contains(&name) && !backups.contains(&name) && preserved.insert(name),
+            !stages.contains(&name)
+                && !backups.contains(&name)
+                && preserved.insert(name, item).is_none(),
             "preserved resource overlaps mutation"
         );
         confirm(&item.path, &item.sha256)?;
+    }
+    if matches!(
+        record.plan.operation,
+        Operation::Install | Operation::Upgrade | Operation::Modify
+    ) {
+        // Full upgrades (including legacy records) stage every selected file.
+        // An incremental upgrade may instead bind an untouched copy to both
+        // manifests, the original and selected receipts, and its live bytes.
+        let runtime = key(&root.join(".avelin/avelin-app.exe"));
+        let upgrading = record.plan.operation == Operation::Upgrade;
+        let eligible = if upgrading {
+            reuse_candidates(
+                &record.plan,
+                record
+                    .original_manifest
+                    .as_ref()
+                    .context("original manifest missing")?,
+                manifest,
+            )?
+        } else {
+            BTreeMap::new()
+        };
+        for name in next_files.keys().chain(upgrading.then_some(&runtime)) {
+            if stages.contains(name)
+                || (record.plan.operation == Operation::Modify && previous_files.contains(name))
+            {
+                continue;
+            }
+            let reuse = eligible.get(name).zip(preserved.get(name));
+            ensure!(
+                reuse.is_some_and(|((hash, size), item)| {
+                    item.sha256 == *hash && size.is_none_or(|value| value == item.size)
+                }),
+                "recovery omits a selected component deployment or has invalid reuse evidence"
+            );
+        }
     }
     let mut absent = BTreeSet::new();
     for path in &record.absent_resources {
@@ -634,7 +662,7 @@ fn validate_resources(record: &RecoveryRecord, manifest: &Manifest, session: &Pa
                 && allowed.contains(&name)
                 && !stages.contains(&name)
                 && !backups.contains(&name)
-                && !preserved.contains(&name)
+                && !preserved.contains_key(&name)
                 && absent.insert(name),
             "invalid missing component state"
         );

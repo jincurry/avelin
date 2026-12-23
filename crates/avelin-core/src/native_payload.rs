@@ -1,11 +1,10 @@
-//! Version 1 of the native worker's embedded payload. All integers are little endian.
-//!
-//! Layout: 16-byte magic, u32 version, u32 file count, u64 runtime length,
-//! runtime bytes, then a u64 length and bytes for each manifest file in order.
-//! Names exist only in the validated manifest. There is no compression or path
-//! interpretation in the archive, and no bytes may follow the final file.
+//! Native worker payloads, little-endian. P001 is the original literal
+//! format. P002 adds independently bounded zlib blocks and content references.
+//! Only the validated manifest contains paths. Neither format permits a tail.
+mod packed;
 use crate::{Manifest, hash_bytes, reject_reparse};
 use anyhow::{Context, Result, ensure};
+pub use packed::PayloadStats;
 use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
@@ -15,15 +14,27 @@ use std::{
 };
 
 pub const MAGIC: &[u8; 16] = b"AVELIN-RUST-P001";
+/// The P002 reader embeds this diagnostic in both Windows executables.
+/// Used only to catch accidental version skew, never to authenticate code.
+pub const PACKED_READER: &str = "AVELIN_READER_P002: invalid packed version or count";
 const VERSION: u32 = 1;
 const HEADER_SIZE: u64 = 32;
 const MAX_SIZE: u64 = 1024 * 1024 * 1024;
 
-/// Borrowed, fully checked payload slices in the manifest's file order.
+/// P001 only. Borrowed, fully checked payload slices in the manifest's file order.
 #[derive(Debug)]
 pub struct NativePayload<'a> {
     pub runtime: &'a [u8],
     pub files: Vec<&'a [u8]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Entry {
+    offset: u64,
+    stored: u64,
+    size: u64,
+    blocks: bool,
+    source: usize,
 }
 
 /// Verified ranges in a worker executable. The worker pins the executable
@@ -32,9 +43,9 @@ pub struct NativeArchive {
     manifest: Manifest,
     file: RefCell<BufReader<File>>,
     position: Cell<Option<u64>>,
-    runtime_start: u64,
-    runtime_length: u64,
-    offsets: Vec<u64>,
+    start: u64,
+    entries: Vec<Entry>,
+    scratch: RefCell<Option<packed::Scratch>>,
 }
 
 impl NativeArchive {
@@ -49,31 +60,19 @@ impl NativeArchive {
         package.file.read_exact(&mut bytes)?;
         let expected: Manifest = serde_json::from_slice(&bytes)?;
         drop(bytes);
-        let (runtime_length, manifest) =
+        let (entries, manifest) =
             package.verify(|reader, length| verify_stream(reader, length, &expected))?;
         ensure!(
             expected == manifest,
             "worker manifest changed during verification"
         );
-        let runtime_start = package.start + HEADER_SIZE;
-        // parse_entries has checked all lengths against the bounded stream.
-        let mut next = runtime_start + runtime_length;
-        let mut offsets = Vec::with_capacity(manifest.files.len());
-        for item in &manifest.files {
-            offsets.push(next + 8);
-            next += 8 + item.size;
-        }
-        ensure!(
-            next == package.start + package.backend_len,
-            "native index length mismatch"
-        );
         Ok(Self {
             manifest,
             file: RefCell::new(BufReader::with_capacity(128 * 1024, package.file)),
             position: Cell::new(None),
-            runtime_start,
-            runtime_length,
-            offsets,
+            start: package.start,
+            entries,
+            scratch: RefCell::new(None),
         })
     }
 
@@ -81,7 +80,7 @@ impl NativeArchive {
         &self.manifest
     }
     pub fn runtime_length(&self) -> u64 {
-        self.runtime_length
+        self.entries[0].size
     }
 
     /// The runtime has no file index. Adjacent payload entries usually share
@@ -91,14 +90,12 @@ impl NativeArchive {
         index: Option<usize>,
         consume: impl FnOnce(&mut dyn Read) -> Result<T>,
     ) -> Result<T> {
-        let (offset, length) = if let Some(i) = index {
-            (
-                *self.offsets.get(i).context("invalid payload index")?,
-                self.manifest.files[i].size,
-            )
-        } else {
-            (self.runtime_start, self.runtime_length)
+        let index = match index {
+            Some(i) => i.checked_add(1).context("invalid index")?,
+            None => 0,
         };
+        let entry = *self.entries.get(index).context("invalid payload index")?;
+        let offset = self.start + entry.offset;
         let mut file = self.file.try_borrow_mut()?;
         // Preserve read-ahead for adjacent small files. Partial reads and
         // failed consumers invalidate the cursor before the next entry.
@@ -108,10 +105,22 @@ impl NativeArchive {
                 file.seek(SeekFrom::Start(offset))?;
             }
         }
-        let mut entry = (&mut *file).take(length);
-        let value = consume(&mut entry)?;
-        ensure!(entry.limit() == 0, "incomplete payload entry");
-        self.position.set(Some(offset + length));
+        let mut input = (&mut *file).take(entry.stored);
+        let value = if entry.blocks {
+            let mut scratch = self.scratch.try_borrow_mut()?;
+            let mut decoder = packed::Blocks::new(
+                &mut input,
+                scratch.get_or_insert_with(packed::Scratch::new),
+                entry.size,
+            );
+            let value = consume(&mut decoder)?;
+            decoder.finish()?;
+            value
+        } else {
+            consume(&mut input)?
+        };
+        ensure!(input.limit() == 0, "incomplete payload entry");
+        self.position.set(Some(offset + entry.stored));
         Ok(value)
     }
 }
@@ -238,63 +247,58 @@ impl<'a> NativePayload<'a> {
     }
 }
 
-pub(crate) fn verify_stream(input: impl Read, length: u64, manifest: &Manifest) -> Result<u64> {
-    // The caller also verifies the embedded manifest and compares it to this
-    // expected manifest. No path is accessed based on the unverified input.
-    ensure!(length <= MAX_SIZE, "native payload exceeds 1 GiB");
-    let reader = Stream {
-        input: BufReader::with_capacity(128 * 1024, input),
-        buffer: vec![0; 128 * 1024],
-    };
-    let (runtime_length, _) = parse_entries(reader, manifest)?;
-    Ok(runtime_length)
+fn check_logical_size(runtime: u64, manifest: &Manifest) -> Result<()> {
+    let total = manifest.files.iter().try_fold(
+        HEADER_SIZE
+            .checked_add(runtime)
+            .context("native runtime size overflow")?,
+        |total, file| {
+            total
+                .checked_add(8)
+                .and_then(|n| n.checked_add(file.size))
+                .context("native payload size overflow")
+        },
+    )?;
+    ensure!(total <= MAX_SIZE, "logical native payload exceeds 1 GiB");
+    Ok(())
 }
 
-/// Copy a file while checking the exact bytes written, not a prior pathname read.
-fn write_checked(
-    output: &mut impl Write,
-    path: &Path,
-    expected_size: u64,
-    expected_hash: &str,
-    buffer: &mut [u8],
-) -> Result<()> {
-    reject_reparse(path)?;
-    let mut input = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let metadata = input.metadata()?;
-    ensure!(
-        metadata.is_file(),
-        "native payload input is not a regular file"
-    );
-    ensure!(
-        metadata.len() == expected_size,
-        "native input size changed: {}",
-        path.display()
-    );
-    let mut hasher = Sha256::new();
-    let mut remaining = expected_size;
-    while remaining > 0 {
-        let capacity = remaining.min(buffer.len() as u64) as usize;
-        let read = input.read(&mut buffer[..capacity])?;
-        ensure!(
-            read != 0,
-            "native input truncated while copying: {}",
-            path.display()
-        );
-        output.write_all(&buffer[..read])?;
-        hasher.update(&buffer[..read]);
-        remaining -= read as u64;
+pub(crate) fn verify_stream(
+    input: impl Read,
+    length: u64,
+    manifest: &Manifest,
+) -> Result<Vec<Entry>> {
+    ensure!(length <= MAX_SIZE, "native payload exceeds 1 GiB");
+    ensure!(manifest.files.len() <= 50_000, "too many native files");
+    let mut reader = BufReader::with_capacity(128 * 1024, input);
+    let mut magic = [0; 16];
+    reader.read_exact(&mut magic)?;
+    if &magic == packed::PACKED_MAGIC {
+        return packed::verify(reader, length, manifest);
     }
-    ensure!(
-        input.read(&mut buffer[..1])? == 0,
-        "native input grew while copying: {}",
-        path.display()
-    );
-    ensure!(
-        hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected_hash),
-        "native input SHA-256 changed while copying: {}",
-        path.display()
-    );
-    Ok(())
+    ensure!(&magic == MAGIC, "invalid native payload magic");
+    let reader = Stream {
+        input: BufReader::with_capacity(128 * 1024, magic.as_slice().chain(reader)),
+        buffer: vec![0; 128 * 1024],
+    };
+    let (runtime, files) = parse_entries(reader, manifest)?;
+    let mut entries = Vec::with_capacity(files.len() + 1);
+    let mut next = HEADER_SIZE;
+    for (source, size) in std::iter::once(runtime).chain(files).enumerate() {
+        if source != 0 {
+            next += 8;
+        }
+        entries.push(Entry {
+            offset: next,
+            stored: size,
+            size,
+            blocks: false,
+            source,
+        });
+        next += size;
+    }
+    ensure!(next == length, "native index length mismatch");
+    Ok(entries)
 }
 
 /// Write a new native payload; existing outputs are never replaced. A failed
@@ -305,6 +309,17 @@ pub fn write_payload(
     manifest: &Manifest,
     output: &Path,
 ) -> Result<()> {
+    write_with_format(source, runtime, manifest, output, false).map(|_| ())
+}
+
+/// The legacy writer is available for consumers with P001-only readers.
+pub fn write_with_format(
+    source: &Path,
+    runtime: &Path,
+    manifest: &Manifest,
+    output: &Path,
+    packed: bool,
+) -> Result<PayloadStats> {
     manifest.validate()?;
     reject_reparse(source)?;
     reject_reparse(runtime)?;
@@ -316,41 +331,32 @@ pub fn write_payload(
         .context("native payload requires a runtime SHA-256")?;
     let runtime_length = std::fs::metadata(runtime)?.len();
     ensure!(runtime_length > 0, "empty native runtime");
-    let total = manifest.files.iter().try_fold(
-        HEADER_SIZE
-            .checked_add(runtime_length)
-            .context("native runtime size overflow")?,
-        |total, file| {
-            total
-                .checked_add(8)
-                .and_then(|n| n.checked_add(file.size))
-                .context("native payload size overflow")
-        },
-    )?;
-    ensure!(total <= MAX_SIZE, "native payload exceeds 1 GiB");
+    check_logical_size(runtime_length, manifest)?;
     let output_file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(output)
         .with_context(|| format!("create new native payload {}", output.display()))?;
     let mut out = BufWriter::with_capacity(128 * 1024, output_file);
-    let mut buffer = vec![0; 128 * 1024];
-    out.write_all(MAGIC)?;
-    out.write_all(&VERSION.to_le_bytes())?;
+    let mut encoder = packed::Encoder::new(packed);
+    out.write_all(if packed { packed::PACKED_MAGIC } else { MAGIC })?;
+    out.write_all(&encoder.stats.version.to_le_bytes())?;
     out.write_all(&(manifest.files.len() as u32).to_le_bytes())?;
     out.write_all(&runtime_length.to_le_bytes())?;
-    write_checked(&mut out, runtime, runtime_length, runtime_hash, &mut buffer)?;
-    for file in &manifest.files {
-        // Split the normalized Windows path explicitly so this format is also
-        // reproducible by tooling running on a non-Windows host.
+    encoder.write(&mut out, 0, runtime, runtime_length, runtime_hash)?;
+    for (i, file) in manifest.files.iter().enumerate() {
         let mut path = source.to_path_buf();
         path.extend(file.path.split('\\'));
-        out.write_all(&file.size.to_le_bytes())?;
-        write_checked(&mut out, &path, file.size, &file.sha256, &mut buffer)?;
+        encoder.write(&mut out, i + 1, &path, file.size, &file.sha256)?;
     }
     out.flush()?;
     out.get_ref().sync_all()?;
-    Ok(())
+    encoder.stats.stored_bytes = out.get_ref().metadata()?.len();
+    ensure!(
+        encoder.stats.stored_bytes <= MAX_SIZE,
+        "native payload exceeds 1 GiB"
+    );
+    Ok(encoder.stats)
 }
 
 #[cfg(test)]

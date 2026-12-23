@@ -40,6 +40,14 @@ def main():
 
     accepts("model", manifest, "Manifest")
     accepts("updates", release)
+    patch = dict(from_version="1.0.0", base_sha256="0" * 64,
+                 url="https://downloads.example.com/v2.avdelta", size=123, sha256="1" * 64)
+    v2 = dict(release, schema_version=2, delta=patch)
+    accepts("updates", v2)
+    rejects("updates", dict(release, delta=patch))
+    for invalid_patch in [None, {}, dict(patch, size=0), dict(patch, sha256="short"),
+                          dict(patch, url="http://example.org/patch"), dict(patch, extra=True)]:
+        rejects("updates", dict(v2, delta=invalid_patch))
     for name, definition in [("manifest.json", "Manifest"), ("receipt.json", "Receipt"), ("install-plan.json", "InstallPlan")]:
         old = fixture(name)
         accepts("model", old, definition)

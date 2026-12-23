@@ -45,7 +45,7 @@ function NewFeatureCase([string]$Label) {
     $script:RegistrySubkey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Avelin.M0.' + $script:AppId
     Require (-not (RegistrySnapshot).exists) 'Unique test registration exists'
 }
-function FeatureConfig([string]$Label, [string]$Extra = '', [string]$Scope = 'current_user') {
+function FeatureConfig([string]$Label, [string]$Extra = '', [string]$Scope = 'current_user', [string]$Version = '1.0.0') {
     $project = Inside (Join-Path $script:CaseRoot "project-$Label") $script:RunRoot
     $payload = Join-Path $project 'payload'; $null=[IO.Directory]::CreateDirectory($payload)
     [IO.File]::Copy($script:SampleBinary,(Join-Path $payload 'app.exe'),$false)
@@ -55,7 +55,7 @@ schema_version = 2
 [app]
 id = "$($script:AppId)"
 name = "Windows feature acceptance fixture"
-version = "1.0.0"
+version = "$Version"
 entry = "app.exe"
 [payload]
 directory = "payload"
@@ -154,6 +154,16 @@ channel = "stable"
     $feed=Json $feedPath
     Require ($feed.app_id -ceq $script:AppId -and $feed.version -ceq '1.0.0' -and $feed.platform -ceq 'windows-x64' -and $feed.channel -ceq 'stable') 'Published update identity differs'
     Require ($feed.sha256 -ceq (Hash $package.Setup) -and $feed.size -eq (Get-Item -LiteralPath $package.Setup).Length) 'Published update hash/size do not bind actual Setup bytes'
+    Require ($feed.schema_version -eq 1 -and $feed.PSObject.Properties.Name -cnotcontains 'delta') 'Default feed must stay v1'
+    $next = FeaturePackage 'next' (FeatureConfig 'next' -Version '1.1.0')
+    $v2 = Join-Path $script:CaseRoot 'delta.json'
+    $patch = Join-Path $script:CaseRoot 'update.avdelta'
+    $rebuilt = Join-Path $script:CaseRoot 'rebuilt.exe'
+    InvokeFixtureProcess $script:CliBinary @('update-feed','--setup',$next.Setup,'--setup-url','https://example.invalid/Next.exe','--delta-from',$package.Setup,'--delta-url','https://example.invalid/update.avdelta','--delta-output',$patch,'--output',$v2) 'create-delta'
+    $release = Json $v2
+    Require ($release.schema_version -eq 2 -and $release.delta.sha256 -ceq (Hash $patch) -and $release.delta.size -lt $release.size) 'Expected a smaller checked patch'
+    InvokeFixtureProcess $script:CliBinary @('update-apply','--setup',$package.Setup,'--feed',$v2,'--patch',$patch,'--output',$rebuilt) 'apply-delta'
+    Require ((Hash $rebuilt) -ceq (Hash $next.Setup)) 'Delta did not reconstruct the exact next Setup'
     Pass 'update-feed-binds-actual-setup'
     $badFeed=Join-Path $script:CaseRoot 'insecure.json'
     InvokeFixtureProcess $script:CliBinary @('update-feed','--setup',$package.Setup,'--setup-url','http://example.invalid/Setup.exe','--output',$badFeed) 'reject-insecure-setup-url' -ExpectedExit 1

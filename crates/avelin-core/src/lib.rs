@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 pub mod components;
+pub mod delta;
 pub mod model;
 pub mod native_payload;
 pub mod prerequisites;

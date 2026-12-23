@@ -90,6 +90,9 @@ $caseNames = @(
 )
 $commandNames = @('rustup-installed', 'rustc-version', 'rustup-which-rustc', 'rustup-which-cargo', 'rustup-which-rustfmt', 'rust-targets', 'python-version', 'fmt', 'source-tests', 'host-release', 'collect-licenses', 'verify-licenses', 'package', 'verify-extracted-kit', 'rust-lifecycle', 'rust-interruption', 'verify-kit-after-acceptance')
 $processNames = @($caseNames) + @('upgrade-before-commit', 'uninstall-b', 'reinstall-b', 'final-uninstall-bootstrap', 'after-commit-install', 'after-commit-upgrade', 'after-commit-uninstall', 'rollback-install', 'rollback-upgrade', 'rollback-reject-reentry', 'after-commit-diagnose', 'rollback-diagnose')
+foreach ($label in @('uninstall-b', 'after-commit-uninstall')) {
+    $processNames += @("$label-retry-1", "$label-retry-2")
+}
 foreach ($label in @('native-a', 'native-b', 'after-commit-a', 'after-commit-b', 'rollback-a', 'rollback-b')) {
     $processNames += "check-$label", "build-$label"
 }
@@ -205,7 +208,7 @@ if ($latestTask) {
     # A confirmed rollback can replace the displayed reason with a generic
     # localized message. Classify the retained worker detail separately, using
     # the same fixed codes; never export its free text, paths or identities.
-    $public.lifecycle.last_task = @{ name = $latestTask.name; result = SelectEnum $task['result'] @('Succeeded', 'Failed', 'Cancelled', 'Unknown', 'NotStarted'); exit_code = Number $task['exit_code']; coordinator_exit_code = Number $task['coordinator_exit_code']; last_phase = $phase; diagnostic_code = SelectEnum $diagnostic['code'] @('AVELIN_TASK_FAILED', 'AVELIN_RESULT_UNKNOWN'); reason_codes = @(ReasonCodes $diagnostic['reason']); backend_reason_codes = @(ReasonCodes $task['backend_terminal_detail']) }
+    $public.lifecycle.last_task = @{ name = $latestTask.name; result = SelectEnum $task['result'] @('Succeeded', 'Failed', 'Cancelled', 'Unknown', 'NotStarted'); exit_code = Number $task['exit_code']; coordinator_exit_code = Number $task['coordinator_exit_code']; last_phase = $phase; diagnostic_code = SelectEnum $diagnostic['code'] @('AVELIN_TASK_FAILED', 'AVELIN_RESULT_UNKNOWN', 'AVELIN_RESOURCES_IN_USE'); reason_codes = @(ReasonCodes $diagnostic['reason']); backend_reason_codes = @(ReasonCodes $task['backend_terminal_detail']) }
 }
 foreach ($point in @('prepared', 'after-first-publish', 'after-commit')) {
     foreach ($victim in @('backend', 'coordinator')) {

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://avelin.dev/schemas/m1/updates.schema.json",
-  "title": "Avelin HTTPS update feed v1",
+  "title": "Avelin HTTPS update feed v1 and v2",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,7 +16,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": 1
+      "enum": [1, 2]
     },
     "app_id": {
       "type": "string",
@@ -48,7 +48,23 @@
     "sha256": {
       "type": "string",
       "pattern": "^[0-9A-Fa-f]{64}$"
+    },
+    "delta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from_version", "base_sha256", "url", "size", "sha256"],
+      "properties": {
+        "from_version": { "type": "string", "minLength": 1 },
+        "base_sha256": { "$ref": "#/properties/sha256" },
+        "url": { "$ref": "#/properties/setup_url" },
+        "size": { "type": "integer", "minimum": 21, "maximum": 2147483647 },
+        "sha256": { "$ref": "#/properties/sha256" }
+      },
+      "description": "The base is the previous runtime after its first 4096 bytes followed by its exact worker bundle. The patch must be smaller than the advertised full Setup and originate from an older version."
     }
   },
+  "if": { "properties": { "schema_version": { "const": 2 } } },
+  "then": { "required": ["delta"] },
+  "else": { "not": { "required": ["delta"] } },
   "description": "The configured HTTPS feed is the trust source. SHA-256 binds bytes to that feed, not publisher signing. Runtime validates redirects, full Setup structure, product/version and the existing install scope before handoff."
 }

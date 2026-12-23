@@ -8,7 +8,7 @@ use avelin_core::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     path::{Path, PathBuf},
     ptr,
@@ -43,6 +43,8 @@ pub struct PreviousInstallation {
     pub receipt_sha256: String,
     pub registration: Registration,
     pub backup: Vec<OwnedResource>,
+    pub reused: Vec<OwnedResource>,
+    pub reused_runtime: Option<OwnedResource>,
     pub preserved: Vec<OwnedResource>,
     pub shortcuts: Vec<ShortcutRecord>,
     pub previously_absent: Vec<PathBuf>,
@@ -349,23 +351,36 @@ pub fn prepare(
         .context("upgrade requires the existing product registration")?;
     verify_registration(&registration, &old, target)?;
     let mut backup = Vec::new();
+    let mut reused = Vec::new();
+    let mut reused_runtime = None;
     let mut preserved = Vec::new();
     let mut previously_absent = Vec::new();
+    // Machine publication also establishes protected file ACLs. A matching
+    // digest alone cannot establish that a machine file still has those ACLs.
+    let incremental = !modify && manifest.install_scope.is_current_user();
     // Modify may keep a changed file that was already installed. Upgrade
     // must reject a modified file if the incoming payload would replace it.
-    let compared_paths = file_paths(if modify {
+    let compared: BTreeMap<_, _> = (if modify {
         &receipt.files
     } else {
         &selected_files
-    });
+    })
+    .iter()
+    .map(|file| (WindowsPath::new(&file.path), file))
+    .collect();
     for file in &receipt.files {
         let path = target.join(&file.path);
         if let Some(current) = observe(&path)? {
-            if current.sha256 == file.sha256 {
+            let incoming = compared.get(&WindowsPath::new(&file.path));
+            if current.sha256 == file.sha256 && current.size == file.size {
+                if incremental && incoming.copied() == Some(file) {
+                    reused.push(current);
+                    continue;
+                }
                 backup.push(current);
             } else {
                 ensure!(
-                    modify || !compared_paths.contains(&WindowsPath::new(&file.path)),
+                    modify || incoming.is_none(),
                     "upgrade would overwrite a modified installed file: {}",
                     path.display()
                 );
@@ -375,14 +390,15 @@ pub fn prepare(
             previously_absent.push(path);
         }
     }
-    let backed_up = resource_paths(&backup);
+    let mut owned = resource_paths(&backup);
+    owned.extend(resource_paths(&reused));
     for file in &selected_files {
         let path = target.join(&file.path);
         check_destination(&path, target)?;
         if path.try_exists()? {
             ensure!(
-                (modify && compared_paths.contains(&WindowsPath::new(&file.path)))
-                    || backed_up.contains(&WindowsPath::new(&path.to_string_lossy())),
+                (modify && compared.contains_key(&WindowsPath::new(&file.path)))
+                    || owned.contains(&WindowsPath::new(&path.to_string_lossy())),
                 "upgrade destination conflicts with an unknown or modified resource: {}",
                 path.display()
             );
@@ -415,7 +431,14 @@ pub fn prepare(
             "installed component changed: {}",
             path.display()
         );
-        backup.push(item);
+        if incremental
+            && relative == ".avelin/avelin-app.exe"
+            && old.runtime_sha256 == manifest.runtime_sha256
+        {
+            reused_runtime = Some(item);
+        } else {
+            backup.push(item);
+        }
     }
     let mut shortcuts = Vec::new();
     for (kind, selected) in [
@@ -462,6 +485,8 @@ pub fn prepare(
         receipt_sha256,
         registration,
         backup,
+        reused,
+        reused_runtime,
         preserved,
         shortcuts,
         previously_absent,
@@ -570,7 +595,12 @@ pub fn verify_removed(
 }
 
 pub fn verify_rollback(previous: &PreviousInstallation, target: &Path) -> Result<()> {
-    for item in &previous.backup {
+    for item in previous
+        .backup
+        .iter()
+        .chain(&previous.reused)
+        .chain(&previous.reused_runtime)
+    {
         resources::confirm_owned_hash(&item.path, &item.sha256)?;
     }
     for path in &previous.previously_absent {

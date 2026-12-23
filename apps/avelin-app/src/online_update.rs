@@ -140,11 +140,16 @@ pub fn download_and_launch(
     if manifest.install_scope == InstallScope::AllUsers {
         avelin_core::scope::protect_machine_session(directory.path())?;
     }
-    let download: DownloadedUpdate = avelin_core::updates::download_cancel(
+    let download: DownloadedUpdate = avelin_core::updates::download_using(
         release,
         &directory.path().join("Setup.exe"),
+        avelin_core::updates::Base::Installed {
+            root: target,
+            manifest,
+        },
         shutdown,
     )?;
+    log::info!(target:"avelin_app::online_update","Verified update transfer: {}",download.transfer);
     (|| -> Result<UpdateHandoff> {
         validate_handoff(manifest, &download.manifest)?;
         // Revalidate installed identity after network I/O, before a new process exists.

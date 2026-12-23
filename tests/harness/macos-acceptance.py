@@ -2,14 +2,17 @@
 
 from contextlib import contextmanager
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import plistlib
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -41,6 +44,116 @@ def digest(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def test_identity(directory):
+    """Create a per-run CA. Neither certificate enters the system keychain."""
+    directory.mkdir(mode=0o700)
+    ca = directory / "ca.pem"
+    ca_key = directory / "ca.key"
+    cert = directory / "server.pem"
+    key = directory / "server.key"
+    config = directory / "openssl.cnf"
+    request = directory / "localhost.csr"
+    config.write_text("""[req]
+distinguished_name = dn
+[dn]
+[ca_cert]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+[server_cert]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+""")
+    openssl = shutil.which("openssl")
+    require(openssl, "openssl required for the loopback HTTPS fixture")
+    new_key = [openssl, "req", "-config", config, "-new", "-newkey", "rsa:2048",
+               "-nodes", "-sha256"]
+    run(*new_key, "-x509", "-days", "1", "-extensions", "ca_cert",
+        "-subj", "/CN=Avelin acceptance fixture CA", "-keyout", ca_key, "-out", ca)
+    run(*new_key, "-subj", "/CN=localhost", "-keyout", key, "-out", request)
+    run(openssl, "x509", "-req", "-in", request, "-CA", ca, "-CAkey", ca_key,
+        "-set_serial", "1", "-days", "1", "-sha256", "-extfile", config,
+        "-extensions", "server_cert", "-out", cert)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    ca_key.unlink()
+    key.unlink()
+    return ca, context
+
+
+class UpdateHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        # Apply timeouts in the request thread. A stalled handshake cannot
+        # block acceptance of other connections or shutdown of the listener.
+        self.request.settimeout(10)
+        self.request = self.server.tls.wrap_socket(self.request, server_side=True)
+        super().setup()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self.request.close()
+
+    def do_GET(self):
+        self.server.requests.append(self.path)
+        if self.path == "/Example.dmg":
+            file = self.server.image
+        elif self.path in ("/stable.json", "/redirect", "/slow"):
+            file = self.server.feed
+        else:
+            file = None
+        if file is None:
+            self.send_error(404)
+            return
+        try:
+            with file.open("rb") as source:
+                if self.path == "/redirect":
+                    # A valid feed body ensures a client can't reject the
+                    # redirect by accident just because the body was empty.
+                    self.send_response(302)
+                    self.send_header("Location", "/stable.json")
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Length", str(file.stat().st_size))
+                self.end_headers()
+                if self.path == "/slow":
+                    self.wfile.flush()
+                    time.sleep(2)
+                shutil.copyfileobj(source, self.wfile)
+        except (ConnectionError, ssl.SSLError):
+            if self.path not in ("/slow", "/redirect"):
+                raise
+
+    def log_message(self, fmt, *args):
+        # Only log the fixed routes accepted by the fixture.
+        if getattr(self, "path", None) in ("/stable.json", "/Example.dmg", "/redirect", "/slow"):
+            print(f"Loopback HTTPS {self.command} {self.path}", flush=True)
+
+
+@contextmanager
+def update_server(root):
+    ca, tls = test_identity(root / "tls")
+    with ThreadingHTTPServer(("127.0.0.1", 0), UpdateHandler) as server:
+        server.daemon_threads = False  # server_close waits for handler completion
+        server.tls = tls
+        server.ca = ca
+        server.origin = f"https://127.0.0.1:{server.server_port}"
+        server.requests = []
+        server.feed = server.image = None
+        thread = threading.Thread(target=server.serve_forever, name="avelin-https")
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def make_app(folder, name, identifier, version):
@@ -101,7 +214,7 @@ def mounted(dmg):
                     time.sleep(1)
 
 
-def make_image(cli, root, version, mode):
+def make_image(cli, root, version, mode, origin=None):
     folder = root / f"{mode}-{version}"
     main = make_app(folder, APP, PRODUCT, version)
     config = folder / "avelin.toml"
@@ -114,6 +227,7 @@ def make_image(cli, root, version, mode):
     run(*checked, rejection=(1, "unsafe link in bundle"))
     bad_link.unlink()
     if mode == "installer":
+        require(origin, "installer needs the loopback update site")
         make_app(folder, TOOLS, PRODUCT + ".tools", version)
         with config.open("a") as out:
             out.write(f"""
@@ -127,7 +241,7 @@ default_selected = false
 accent_color = "#176955"
 locale = "en-US"
 [updates]
-feed_url = "https://example.com/stable.json"
+feed_url = "{origin}/stable.json"
 """)
     else:
         config.write_text(config.read_text().replace('"installer"', '"drag"'))
@@ -162,21 +276,27 @@ def status(runtime, version, selected=None):
         require(set(current["selected"]) == set(selected), f"wrong selection: {current}")
 
 
-def verify_download(original_env, base, feed, image, destination):
-    # Only the unit-test binary substitutes local input for HTTPS. Give Cargo
-    # its normal cache directories, never the temporary installer HOME.
+def verify_download(original_env, base, feed, image, destination, server):
+    # Only the test binary sees the temporary CA. Use the normal Cargo home
+    # and ensure that loopback requests cannot pass through an external proxy.
+    server.feed, server.image = feed, image
     env = dict(original_env, AVELIN_MAC_BASE_FIXTURE=str(base),
                AVELIN_MAC_FEED_FIXTURE=str(feed),
                AVELIN_MAC_SETUP_FIXTURE=str(image),
-               AVELIN_MAC_DOWNLOAD_DESTINATION=str(destination))
+               AVELIN_MAC_DOWNLOAD_DESTINATION=str(destination),
+               AVELIN_MAC_TLS_CA=str(server.ca))
+    for name in ("no_proxy", "NO_PROXY"):
+        env[name] = ",".join(filter(None, [env.get(name), "127.0.0.1", "localhost"]))
     run("cargo", "test", "--locked", "-p", "avelin-macos", "--lib",
         "update::tests::mounted_download", "--", "--ignored", "--exact",
         env=env, timeout=300)
     require(destination.is_file() and digest(destination) == json.loads(feed.read_text())["sha256"],
-            "controlled download did not produce the verified image")
+            "loopback HTTPS download did not produce the verified image")
+    require(sorted(server.requests) == sorted(["/stable.json", "/Example.dmg", "/redirect", "/slow"]),
+            f"unexpected loopback HTTPS requests: {server.requests}")
 
 
-def accept(cli, root):
+def accept(cli, root, server):
     original_env = os.environ.copy()
     home = root / "home"
     home.mkdir(mode=0o700)
@@ -192,7 +312,7 @@ def accept(cli, root):
                 "drag installation link missing")
     print("PASS drag image, bundle signature, links and executable", flush=True)
 
-    base = make_image(cli, root, a, "installer")
+    base = make_image(cli, root, a, "installer", server.origin)
     with mounted(base) as volume:
         runtime = installer(volume, a)
         status(runtime, None)
@@ -214,9 +334,9 @@ def accept(cli, root):
         verify_app(tools, a)
     print("PASS installer GUI smoke, default selection, modify and repair", flush=True)
 
-    image = make_image(cli, root, b, "installer")
+    image = make_image(cli, root, b, "installer", server.origin)
     feed = root / "stable.json"
-    setup_url = "https://example.com/Example.dmg"
+    setup_url = server.origin + "/Example.dmg"
     run(cli, "update-feed", "--target", "macos", "--setup", image, "--setup-url",
         setup_url, "--output", feed)
     release = json.loads(feed.read_text())
@@ -227,7 +347,7 @@ def accept(cli, root):
             and release["channel"] == "stable" and release["setup_url"] == setup_url
             and release["architectures"] == [os.uname().machine], "wrong feed target")
     downloaded = root / "downloaded.dmg"
-    verify_download(original_env, base, feed, image, downloaded)
+    verify_download(original_env, base, feed, image, downloaded, server)
     with mounted(downloaded) as volume:
         runtime = installer(volume, b)
         run(runtime, "--silent", "--operation", "upgrade")
@@ -246,7 +366,7 @@ def accept(cli, root):
         run(runtime, "--silent", "--operation", "uninstall")
         status(runtime, None)
         require(not any(p.exists() for p in [main, tools, receipt]), "uninstall left resources")
-    print("PASS feed, controlled download, upgrade, selection inheritance, edit protection and uninstall")
+    print("PASS loopback HTTPS feed and DMG, upgrade, selection inheritance, edit protection and uninstall")
 
 
 if __name__ == "__main__":
@@ -255,7 +375,8 @@ if __name__ == "__main__":
     cli_path = (Path(sys.argv[1]) / "avelin-cli").resolve(strict=True)
     work = Path(tempfile.mkdtemp(prefix="avelin-macos-acceptance-")).resolve()
     try:
-        accept(cli_path, work)
+        with update_server(work) as site:
+            accept(cli_path, work, site)
     finally:
         # Never recurse into a disk image left mounted after a failed detach.
         points = [*work.glob("mount-*"), *work.glob("*/mount-*")]

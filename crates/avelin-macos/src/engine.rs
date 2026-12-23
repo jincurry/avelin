@@ -1,6 +1,6 @@
 //! Per-user bundle transactions. Every destination is derived from a validated
 //! manifest. A package is never extracted into an existing application.
-use crate::{Bundle, Manifest, Package, copy_bundle, tree_hash};
+use crate::{Bundle, Manifest, Package, copy_bundle, tree::repair_snapshot, tree_hash};
 use anyhow::{Context, Result, ensure};
 use avelin_core::{Operation, hash_bytes, model::ensure_newer_version, reject_reparse};
 use serde::{Deserialize, Serialize};
@@ -269,7 +269,7 @@ impl Journal {
                 );
                 plan.missing.insert(bundle.id.clone());
             } else if operation == Operation::Repair {
-                let (sha256, size) = tree_hash(&path)?;
+                let (sha256, size) = repair_snapshot(&path)?;
                 if sha256 != bundle.sha256 {
                     verify_subset(&path, &pkg.source(&bundle.id))?;
                     let snapshot = Bundle {
@@ -379,6 +379,20 @@ impl Journal {
         old
     }
 
+    fn verify_previous(&self, path: &Path, bundle: &Bundle) -> Result<()> {
+        if self.partial.get(&bundle.id) == Some(bundle) {
+            reject_reparse(path)?;
+            let (hash, size) = repair_snapshot(path)?;
+            ensure!(
+                hash == bundle.sha256 && size == bundle.size,
+                "incomplete application changed during repair"
+            );
+            Ok(())
+        } else {
+            verify_bundle(path, bundle)
+        }
+    }
+
     fn changes(&self) -> Vec<Change<'_>> {
         let before = self.previous();
         let after = selected(&self.after);
@@ -414,7 +428,7 @@ fn verify_subset(current: &Path, original: &Path) -> Result<()> {
     );
     if meta.is_symlink() {
         ensure!(
-            fs::read_link(current)? == fs::read_link(original)?,
+            fs::read_link(current)?.as_os_str() == fs::read_link(original)?.as_os_str(),
             "application link changed"
         );
         return Ok(());
@@ -424,8 +438,15 @@ fn verify_subset(current: &Path, original: &Path) -> Result<()> {
         "application permissions changed"
     );
     if meta.is_dir() {
+        let expected_names = fs::read_dir(original)?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<BTreeSet<_>>>()?;
         for entry in fs::read_dir(current)? {
             let entry = entry?;
+            ensure!(
+                expected_names.contains(&entry.file_name()),
+                "unexpected or renamed application file"
+            );
             verify_subset(&entry.path(), &original.join(entry.file_name()))?;
         }
     } else {
@@ -492,8 +513,10 @@ fn verify_installed(paths: &Paths, plan: &Journal, committed: bool) -> Result<()
                 !exists(&path)?,
                 "missing application was externally replaced"
             );
-        } else {
+        } else if committed {
             verify_bundle(&path, bundle)?;
+        } else {
+            plan.verify_previous(&path, bundle)?;
         }
     }
     for change in plan.changes() {
@@ -512,6 +535,34 @@ fn backup(dir: &Path, b: &Bundle) -> PathBuf {
 }
 fn staged(dir: &Path, b: &Bundle) -> PathBuf {
     dir.join(format!("new-{}.app", b.id))
+}
+
+// APFS may treat two different Unicode spellings as one path. Ask the
+// destination filesystem before starting the transaction. Only remove empty
+// probe directories we just created, never a tree populated by another actor.
+fn check_destination_names(apps: &Path, plan: &Journal) -> Result<()> {
+    let selected = selected(&plan.after);
+    if selected.len() < 2 {
+        return Ok(());
+    }
+    let probe = apps.join(format!(".avelin-check-{}", plan.task));
+    fs::create_dir(&probe)?;
+    let mut created = Vec::new();
+    let result: Result<()> = (|| {
+        for name in selected.keys() {
+            let path = probe.join(name);
+            fs::create_dir(&path)
+                .with_context(|| format!("unusable or conflicting application name: {name}"))?;
+            created.push(path);
+        }
+        Ok(())
+    })();
+    reject_reparse(&probe)?;
+    for path in created {
+        fs::remove_dir(path)?;
+    }
+    fs::remove_dir(probe)?;
+    result
 }
 
 // Moving a published app back into its empty staging slot makes rollback
@@ -537,10 +588,10 @@ fn rollback(paths: &Paths, plan: &Journal, dir: &Path) -> Result<()> {
             let saved = backup(dir, old);
             if !exists(&saved)? {
                 ensure!(!has_new, "original backup missing");
-                verify_bundle(&live, old)?;
+                plan.verify_previous(&live, old)?;
                 continue;
             }
-            verify_bundle(&saved, old)?;
+            plan.verify_previous(&saved, old)?;
         }
         ensure!(has_new || !exists(&live)?, "external application conflict");
     }
@@ -556,12 +607,27 @@ fn rollback(paths: &Paths, plan: &Journal, dir: &Path) -> Result<()> {
         if let Some(old) = change.old {
             let saved = backup(dir, old);
             if exists(&saved)? {
-                verify_bundle(&saved, old)?;
+                plan.verify_previous(&saved, old)?;
                 move_new(&saved, &live)?;
             }
         }
     }
     verify_installed(paths, plan, false)
+}
+
+fn discard_staged_copy(pkg: &Package, path: &Path, new: &Bundle) -> Result<()> {
+    if !exists(path)? {
+        return Ok(());
+    }
+    reject_reparse(path)?;
+    if verify_bundle(path, new).is_err() {
+        // An interrupted copy may contain only some of the package. Every
+        // remaining file must still match the original, including link text.
+        pkg.verify()?;
+        verify_subset(path, &pkg.source(&new.id))?;
+    }
+    fs::remove_dir_all(path)?;
+    Ok(())
 }
 
 fn finish(paths: &Paths, pkg: &Package) -> Result<()> {
@@ -570,12 +636,53 @@ fn finish(paths: &Paths, pkg: &Package) -> Result<()> {
     let dir = paths.state.join(&plan.task);
     reject_reparse(&dir)?;
     let digest = hash(&plan)?;
+    let staging = read_json::<String>(&dir.join("staging"))?;
+    let prepared = read_json::<String>(&dir.join("prepared"))?;
+    let committed = read_json::<String>(&dir.join("committed"))?;
+    let installed = paths.read_receipt(&pkg.manifest.app_id)?;
+    if let Some(marker) = staging {
+        // The atomic switch to 'prepared' precedes the first live rename.
+        // Never apply rollback to an incomplete copy. In particular, an
+        // absent stage cannot be interpreted here as a published application.
+        ensure!(
+            marker == digest
+                && prepared.is_none()
+                && committed.is_none()
+                && installed == plan.before,
+            "inconsistent staging transaction"
+        );
+        for change in plan.changes() {
+            if let Some(old) = change.old {
+                ensure!(!exists(&backup(&dir, old))?, "unexpected staging backup");
+            }
+        }
+        verify_installed(paths, &plan, false)?;
+        // Never delete modified or unknown files. A partial copy may be
+        // removed only when all remaining nodes match a verified source.
+        let mut retained = false;
+        for change in plan.changes() {
+            if let Some(new) = change.new {
+                let path = staged(&dir, new);
+                if discard_staged_copy(pkg, &path, new).is_err() {
+                    // A partially written file is indistinguishable from an
+                    // external edit. Retain it without blocking a later retry.
+                    retained = true;
+                    eprintln!("Unverified staging copy preserved at {}", path.display());
+                }
+            }
+        }
+        fs::remove_file(&paths.pending)?;
+        if !retained {
+            let _ = fs::remove_file(dir.join("staging"));
+            let _ = fs::remove_dir(dir);
+        }
+        return Ok(());
+    }
     ensure!(
-        read_json::<String>(&dir.join("prepared"))? == Some(digest.clone()),
+        prepared.as_ref() == Some(&digest),
         "pending transaction was changed"
     );
-    let installed = paths.read_receipt(&pkg.manifest.app_id)?;
-    if let Some(marker) = read_json::<String>(&dir.join("committed"))? {
+    if let Some(marker) = committed {
         ensure!(marker == digest, "invalid commit record");
         verify_installed(paths, &plan, true)?;
         if installed != plan.after {
@@ -599,12 +706,14 @@ fn finish(paths: &Paths, pkg: &Package) -> Result<()> {
     // The durable outcome now stands. Clean up only the specific, verified
     // copies we created. Leave unfamiliar files in private storage untouched.
     for change in plan.changes() {
-        for (bundle, path) in change
-            .old
-            .map(|b| (b, backup(&dir, b)))
-            .into_iter()
-            .chain(change.new.map(|b| (b, staged(&dir, b))))
-        {
+        if let Some(bundle) = change.old {
+            let path = backup(&dir, bundle);
+            if plan.verify_previous(&path, bundle).is_ok() {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+        if let Some(bundle) = change.new {
+            let path = staged(&dir, bundle);
             if verify_bundle(&path, bundle).is_ok() {
                 let _ = fs::remove_dir_all(path);
             }
@@ -643,10 +752,12 @@ pub fn execute(
     let total = 2 * changes.len() as u64 + 1;
     progress(0, total)?;
     fs::create_dir_all(&paths.apps)?;
+    check_destination_names(&paths.apps, &plan)?;
     let dir = paths.state.join(&plan.task);
     fs::create_dir(&dir)?;
-    // Before the journal exists, live applications have not been touched.
-    // Failure here may only discard the private staging area.
+    // Persist the staging intent before allocating potentially large copies.
+    write_json(&dir.join("staging"), &hash(&plan)?, false)?;
+    write_json(&paths.pending, &plan, false)?;
     let mut prepare = || -> Result<()> {
         for (index, change) in changes.iter().enumerate() {
             if let Some(new) = change.new {
@@ -656,23 +767,20 @@ pub fn execute(
             }
             progress(index as u64 + 1, total)?;
         }
-        write_json(&dir.join("prepared"), &hash(&plan)?, false)?;
-        write_json(&paths.pending, &plan, false)
+        move_new(&dir.join("staging"), &dir.join("prepared"))
     };
     if let Err(e) = prepare() {
-        if !exists(&paths.pending)? && reject_reparse(&dir).is_ok() {
-            let _ = fs::remove_dir_all(&dir);
-        }
+        finish(&paths, package).context("staging incomplete; recover with this installer")?;
         return Err(e);
     }
     let result = (|| -> Result<()> {
         for (index, change) in changes.iter().enumerate() {
             let live = paths.apps.join(change.name);
             if let Some(old) = change.old {
-                verify_bundle(&live, old)?;
+                plan.verify_previous(&live, old)?;
                 let saved = backup(&dir, old);
                 move_new(&live, &saved)?;
-                verify_bundle(&saved, old)?;
+                plan.verify_previous(&saved, old)?;
             }
             if let Some(new) = change.new {
                 move_new(&staged(&dir, new), &live)?;

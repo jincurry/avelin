@@ -1,12 +1,19 @@
 # Avelin · 初栖
 
-**用 Rust 原生界面，为 Windows 应用构建可品牌化的离线安装器。**
+**用 Rust 原生界面，为 Windows 和 macOS 应用构建可品牌化的离线安装器。**
 
-A Windows installer toolkit with a native Rust UI and deployment engine.
+A Windows and macOS installer toolkit with a native Rust UI and deployment engines.
 
-Avelin 将应用发布目录、TOML 配置和品牌资源构建成单个 Setup.exe。GPUI Kit 绘制界面，Rust 负责配置、构包与任务协调；部署统一使用 Rust 原生引擎。项目处于 **开发者预览阶段**，当前 CLI 版本为 `0.1.0-preview.1`。
+Avelin 使用 TOML 描述产品和品牌。Rust CLI 在目标系统上构包，GPUI Kit 绘制安装界面。当前处于**开发者预览阶段**。
 
-## 当前能力
+| 目标平台 | 开发者提供 | 用户拿到 | 接入指南 |
+|---|---|---|---|
+| Windows x64 | 含 EXE 的应用发布目录 | 单个 Setup.exe | [Windows 接入](docs/getting-started.md) |
+| macOS | 已编译的 .app，可附带独立的可选应用 | 带品牌向导或拖拽安装的 DMG | [macOS 构建、安装与维护](docs/macos.md) |
+
+macOS 向导安装到当前用户的 `~/Applications`，可升级、修复、恢复、卸载、更改组件及检查 HTTPS 更新。拖拽模式只分发原应用。请从源码构建 Mac 工具，现有 Windows Release 不含 Mac 组件。
+
+## Windows 能力
 
 - 配置初始化、资源与载荷检查、单 EXE 构建。
 - 中英界面、浅深主题、PNG 品牌图标与文案覆盖。
@@ -20,7 +27,7 @@ Avelin 将应用发布目录、TOML 配置和品牌资源构建成单个 Setup.e
 - 卸载保留未知用户文件和已修改的受管资源。
 - `build` 使用原生 Rust worker 构包和部署，工具链只需 Windows x64 组件。
 
-CLI、GUI runtime 和 Rust worker 均面向 Windows x64。全用户安装、运行库检测和在线更新按应用配置开启，详见[Windows 部署指南](docs/windows-deployment.md)。尚未提供服务/驱动、差分包或后台无人确认的自动安装。恢复边界见[兼容约定](docs/compatibility.md)。
+Windows CLI、GUI runtime 和 Rust worker 均面向 Windows x64。全用户安装、运行库检测和在线更新按应用配置开启，详见[Windows 部署指南](docs/windows-deployment.md)。尚未提供服务/驱动、差分包或后台无人确认的自动安装。恢复边界见[兼容约定](docs/compatibility.md)。
 
 ## 下载预览工具包
 
@@ -28,7 +35,20 @@ CLI、GUI runtime 和 Rust worker 均面向 Windows x64。全用户安装、运�
 
 当前源码已支持[可选组件](docs/optional-components.md)、[系统维护入口与占用检查](docs/windows-maintenance.md)以及[运行库、在线更新与全用户安装](docs/windows-deployment.md)，提供[组件示例](examples/components/README.md)和[部署配置示例](examples/windows-features/README.md)。上面的已发布 `v0.1.0-preview.1` 二进制不包含这些新增功能，体验时需配套构建当前源码。
 
-## 从源码开始
+## 在 Mac 上构建
+
+准备 Rust stable 和带 Metal 工具的 Xcode。以下命令以当前架构的应用为例。
+
+```sh
+cargo build --locked --release -p avelin-cli -p avelin-mac --bins
+target/release/avelin-cli init --target macos --directory project \
+  --bundle ./MyApp.app --app-id com.example.myapp --name MyApp --app-version 1.0.0
+target/release/avelin-cli build --target macos --config project/avelin.toml --output MyApp.dmg
+```
+
+应用 ID 和版本必须与应用内的 Info.plist 一致。开发镜像使用临时签名，尚未接入 Developer ID 签名和公证。详见 [Mac 示例](examples/macos/README.md)。
+
+## 在 Windows 上构建
 
 需要 Windows x64、PowerShell 7.2+、Rust MSVC 工具链、MSVC Build Tools 和 Windows SDK。构建工具只需 x64 目标。
 
@@ -72,6 +92,8 @@ avelin-cli check --config ./MyInstaller/avelin.toml
 |---|---|
 | `apps/avelin-cli` | 配置、载荷清单和原生载荷构包 |
 | `apps/avelin-app` | GUI/静默入口、协调器、进程通信和结果核验 |
+| `apps/avelin-mac` | Mac 向导、静默部署和维护入口 |
+| `crates/avelin-macos` | 应用包校验、事务、恢复、修复和完整镜像更新 |
 | `crates/avelin-core` | 模型、协议、路径检查和包格式 |
 | `crates/avelin-engine` | 原生 Rust 部署、归属卸载、持久事务、恢复和修复 |
 | `crates/avelin-ui` | GPUI 视图、语言和交互 |

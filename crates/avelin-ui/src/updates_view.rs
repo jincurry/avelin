@@ -31,7 +31,14 @@ impl InstallerView {
     pub(super) fn render_updates(&self, cx: &mut Context<Self>) -> AnyElement {
         let pending = self.state.update_pending();
         let title = if self.state.update_launched() {
-            self.localized("升级安装器已打开", "Update installer opened")
+            if self.macos() {
+                self.localized(
+                    "已请求系统打开升级安装器",
+                    "Requested macOS to open the update",
+                )
+            } else {
+                self.localized("升级安装器已打开", "Update installer opened")
+            }
         } else if pending == Some(UpdateRequest::Download) {
             self.localized(
                 "正在下载并验证安装包…",

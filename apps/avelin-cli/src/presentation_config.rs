@@ -114,6 +114,8 @@ mod tests {
             let root =
                 std::env::temp_dir().join(format!("avelin-m1-ui-config-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&root).unwrap();
+            #[cfg(unix)]
+            let root = root.canonicalize().unwrap();
             Self(root)
         }
     }
@@ -123,6 +125,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn branding_and_partial_translations_survive_a_manifest_round_trip() {
         let fixture = Fixture::new();
@@ -179,6 +182,19 @@ directory_name = "AvelinM1Fixture"
             Presentation::default()
                 .text(Locale::Chinese, "window.title", &[("app_name", "Fixture")])
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn relative_brand_paths_are_loaded_on_the_build_host() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("assets")).unwrap();
+        let logo = include_bytes!("../../../examples/nimbus/branding/nimbus.png");
+        fs::write(fixture.0.join("assets/logo.png"), logo).unwrap();
+        let config: UiConfig = toml::from_str("logo='assets/logo.png'").unwrap();
+        assert_eq!(
+            config.load(&fixture.0).unwrap().logo_png.as_deref(),
+            Some(logo.as_slice())
         );
     }
 

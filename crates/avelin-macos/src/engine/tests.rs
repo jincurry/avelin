@@ -8,9 +8,19 @@ thread_local! {
 }
 pub(super) const INTERRUPTED: i32 = 86;
 
+// /var on macOS is a symlink. Use the same resolved root as Paths::new
+// when verifying individual live bundles with the no-link guard.
+fn test_home() -> Result<TempDir> {
+    Ok(TempDir::new_in(std::env::temp_dir().canonicalize()?)?)
+}
+
 // Stop a separate process without unwinding, then require the parent to take
 // the OS lock and recover exclusively from the retained disk evidence.
 fn interrupt(pkg: &Package, home: &Path, op: Operation) -> Result<()> {
+    interrupt_at(pkg, home, op, "publish")
+}
+
+fn interrupt_at(pkg: &Package, home: &Path, op: Operation, point: &str) -> Result<()> {
     fs::write(
         pkg.root.join("manifest.json"),
         serde_json::to_vec(&pkg.manifest)?,
@@ -19,6 +29,7 @@ fn interrupt(pkg: &Package, home: &Path, op: Operation) -> Result<()> {
         .args(["--exact", "engine::tests::interrupted_worker", "--ignored"])
         .current_dir(home)
         .env("AVELIN_TEST_INTERRUPTED_MAC_OPERATION", op.as_str())
+        .env("AVELIN_TEST_MAC_POINT", point)
         .output()?;
     ensure!(
         result.status.code() == Some(INTERRUPTED),
@@ -35,17 +46,124 @@ fn interrupted_worker() -> Result<()> {
         "upgrade" => (Upgrade, "2.0.0"),
         "install" => (Install, "1.0.0"),
         "uninstall" => (Uninstall, "1.0.0"),
+        "repair" => (Repair, "1.0.0"),
         _ => anyhow::bail!("unknown fixture"),
     };
     let package = Package::load(&home.join(format!("package-{version}")))?;
-    INTERRUPT_ON_COMMIT.set(op != Upgrade);
+    let staging = std::env::var("AVELIN_TEST_MAC_POINT")? == "staging";
+    INTERRUPT_ON_COMMIT.set(!staging && !matches!(op, Upgrade | Repair));
     execute(&package, &home, op, None, &mut |current, total| {
-        if op == Upgrade && current + 1 == total {
+        if (staging && current == 1) || (matches!(op, Upgrade | Repair) && current + 1 == total) {
             std::process::exit(INTERRUPTED);
         }
         Ok(())
     })?;
     anyhow::bail!("interruption checkpoint missed")
+}
+
+#[test]
+fn interrupted_staging_is_discoverable_and_preserves_unknown_data() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let mut pkg = fixture(home, "1.0.0")?;
+    pkg.manifest.bundles[1].default_selected = true;
+    let paths = Paths::new(&pkg, home)?;
+    for with_edit in [false, true] {
+        interrupt_at(&pkg, home, Install, "staging")?;
+        assert!(inspect(&pkg, home)?.pending);
+        assert!(run(&pkg, home, Install, None).is_err());
+        let plan: Journal = read_json(&paths.pending)?.unwrap();
+        let dir = paths.state.join(&plan.task);
+        let copy = staged(&dir, &pkg.manifest.bundles[0]);
+        assert!(copy.is_dir());
+        assert!(!staged(&dir, &pkg.manifest.bundles[1]).exists());
+        // Simulate interruption during the first app's copy, leaving only
+        // known files or an unrecognized extra that must not be removed.
+        fs::remove_file(copy.join("Contents/marker"))?;
+        if with_edit {
+            fs::write(copy.join("unrelated"), "mine")?;
+        }
+        let status = run(&pkg, home, Recover, None)?;
+        assert!(!status.pending && status.installed_version.is_none());
+        assert!(!paths.apps.join("Demo.app").exists());
+        if with_edit {
+            assert_eq!(fs::read_to_string(copy.join("unrelated"))?, "mine");
+        } else {
+            assert!(!dir.exists());
+        }
+    }
+    assert!(run(&pkg, home, Install, None)?.same_package);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_framework_target_can_be_repaired_and_rolled_back() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = test_home()?;
+    let home = tmp.path();
+    let mut pkg = fixture(home, "1.0.0")?;
+    let source = pkg.source("core");
+    let framework = source.join("Contents/Frameworks/Tool.framework");
+    fs::create_dir_all(framework.join("Versions/A"))?;
+    fs::write(framework.join("Versions/A/Tool"), "executable")?;
+    symlink("A", framework.join("Versions/Current"))?;
+    symlink("Versions/Current/Tool", framework.join("Tool"))?;
+    let (sha256, size) = tree_hash(&source)?;
+    pkg.manifest.bundles[0].sha256 = sha256;
+    pkg.manifest.bundles[0].size = size;
+    run(&pkg, home, Install, None)?;
+    let app = home.join("Applications/Demo.app");
+    let live = app.join("Contents/Frameworks/Tool.framework");
+    fs::remove_file(live.join("Versions/A/Tool"))?;
+    assert!(tree_hash(&app).is_err());
+    let partial = repair_snapshot(&app)?;
+    interrupt(&pkg, home, Repair)?;
+    assert_eq!(fs::read_to_string(live.join("Tool"))?, "executable");
+    run(&pkg, home, Recover, None)?;
+    assert_eq!(repair_snapshot(&app)?, partial);
+    assert!(tree_hash(&app).is_err());
+    fs::remove_file(live.join("Tool"))?;
+    symlink("Versions/Current/Modified", live.join("Tool"))?;
+    assert!(run(&pkg, home, Repair, None).is_err());
+    assert_eq!(
+        fs::read_link(live.join("Tool"))?,
+        Path::new("Versions/Current/Modified")
+    );
+    fs::remove_file(live.join("Tool"))?;
+    symlink("Versions/Current/Tool", live.join("Tool"))?;
+    run(&pkg, home, Repair, None)?;
+    verify_bundle(&app, &pkg.manifest.bundles[0])?;
+    Ok(())
+}
+
+#[test]
+fn destination_filesystem_decides_unicode_alias_conflicts_before_publication() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let mut pkg = fixture(home, "1.0.0")?;
+    let names = ["Café.app", "Cafe\u{301}.app"];
+    for (bundle, name) in pkg.manifest.bundles.iter_mut().zip(names) {
+        let dir = pkg.root.join(&bundle.id);
+        fs::rename(dir.join(&bundle.name), dir.join(name))?;
+        bundle.name = name.into();
+        bundle.default_selected = true;
+    }
+    let apps = home.join("Applications");
+    fs::create_dir(&apps)?;
+    fs::create_dir(apps.join(names[0]))?;
+    let aliases = apps.join(names[1]).exists();
+    fs::remove_dir(apps.join(names[0]))?;
+    let result = run(&pkg, home, Install, None);
+    if aliases {
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&apps)?.count(), 0);
+    } else {
+        assert!(result?.same_package);
+        assert_eq!(fs::read_dir(&apps)?.count(), 2);
+    }
+    assert!(!inspect(&pkg, home)?.pending);
+    Ok(())
 }
 
 fn fixture(home: &Path, version: &str) -> Result<Package> {
@@ -92,7 +210,7 @@ fn run(pkg: &Package, home: &Path, op: Operation, ids: Option<&[String]>) -> Res
 
 #[test]
 fn version_selection_and_ownership() -> Result<()> {
-    let tmp = TempDir::new()?;
+    let tmp = test_home()?;
     let home = tmp.path();
     let a = fixture(home, "1.0.0")?;
     let b = fixture(home, "2.0.0")?;
@@ -140,7 +258,7 @@ fn version_selection_and_ownership() -> Result<()> {
 
 #[test]
 fn partial_bundle_repair_preserves_the_pretransaction_snapshot() -> Result<()> {
-    let tmp = TempDir::new()?;
+    let tmp = test_home()?;
     let home = tmp.path();
     let a = fixture(home, "1.0.0")?;
     let app = home.join("Applications/Demo.app");
@@ -166,7 +284,7 @@ fn partial_bundle_repair_preserves_the_pretransaction_snapshot() -> Result<()> {
 
 #[test]
 fn pending_precommit_can_only_restore_exact_snapshots() -> Result<()> {
-    let tmp = TempDir::new()?;
+    let tmp = test_home()?;
     let home = tmp.path();
     let a = fixture(home, "1.0.0")?;
     let b = fixture(home, "2.0.0")?;

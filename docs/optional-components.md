@@ -125,7 +125,7 @@ ID 长度为 1–64 个 ASCII 字符，以小写字母开头，只使用小写�
   --components core,component-a --report '<新的升级报告路径>'
 ```
 
-静默 `modify` 必须给出完整组件集合。它要求同一产品、同一用户、同一安装实例和同一构建的原始 Setup；仅版本号相同不足以证明包一致。修复、恢复、卸载不接受 `--components`。
+Windows 静默 `modify` 必须给出完整组件集合。它要求同一产品、同一安装实例和同一构建的原始 Setup。当前用户安装核验用户归属，全用户安装核验机器归属和管理员权限。修复、恢复、卸载不接受 `--components`。macOS 的每个可选组件是独立应用包，详见 [Mac 指南](macos.md)。
 
 GUI 可通过 `--operation modify --install-dir '<原安装目录>'` 直接进入更改页，也可双击同版本原包，在维护页选择“更改组件”。当前源码构建的新安装还能从系统“更改”入口使用已安装离线载荷维护；具体启动命令、旧安装升级要求及占用检查见[Windows 维护入口](windows-maintenance.md)。
 

@@ -81,12 +81,14 @@ enum Command {
         #[arg(long)]
         incomplete_stream: bool,
     },
-    /// Read session/process/file evidence without changing the installation or its lock.
+    /// Read Windows session and process evidence without changing the installation.
+    #[cfg_attr(not(windows), command(hide = true))]
     Diagnose {
         #[arg(long)]
         session: PathBuf,
     },
-    /// Inspect an interrupted Rust transaction with its original Setup; apply only when requested.
+    /// Inspect an interrupted Windows transaction with its original Setup.
+    #[cfg_attr(not(windows), command(hide = true))]
     Recover {
         #[arg(long)]
         session: PathBuf,

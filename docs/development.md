@@ -1,6 +1,6 @@
 # 源码开发
 
-CLI、协调器、GPUI 窗口和 Rust worker 均运行在 Windows x64。本文从仓库源码构建，不依赖历史安装包或已有 `target/` 产物。
+本文描述 Windows x64 开发环境。macOS 的命令、依赖和 GitHub Actions 验收见 [macOS 指南](macos.md)。
 
 ## 环境
 

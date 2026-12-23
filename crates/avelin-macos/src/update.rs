@@ -140,6 +140,27 @@ impl Mounted {
             "installer signature check failed"
         );
         let pkg = Package::load(&app.join("Contents/Resources"))?;
+        let plist = app.join("Contents/Info.plist");
+        ensure!(
+            fs::symlink_metadata(&plist)?.is_file(),
+            "missing installer property list"
+        );
+        let identifier = format!("{}.avelin-installer", pkg.manifest.app_id);
+        for (key, expected) in [
+            ("CFBundleExecutable", "avelin-mac"),
+            ("CFBundlePackageType", "APPL"),
+            ("CFBundleIdentifier", identifier.as_str()),
+        ] {
+            let value = Command::new("/usr/bin/plutil")
+                .args(["-extract", key, "raw", "-expect", "string", "-o", "-", "--"])
+                .arg(&plist)
+                .output()?;
+            ensure!(
+                value.status.success()
+                    && std::str::from_utf8(&value.stdout)?.trim_end_matches('\n') == expected,
+                "unexpected installer {key}"
+            );
+        }
         pkg.verify()?;
         Ok(pkg.manifest)
     }
@@ -208,53 +229,94 @@ fn fetch(url: &str, limit: u64, to: &mut dyn Write, closing: &AtomicBool) -> Res
         cfg!(target_os = "macos"),
         "online Mac updates require macOS"
     );
-    let mut child = Command::new("/usr/bin/curl")
-        .args([
-            "-q",
-            "--fail",
-            "--silent",
-            "--globoff",
-            "--proto",
-            "=https",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "300",
-            "--speed-limit",
-            "1",
-            "--speed-time",
-            "15",
-            "--url",
-            url,
-        ])
+    let mut command = Command::new("/usr/bin/curl");
+    command.args([
+        "-q",
+        "--fail",
+        "--silent",
+        "--globoff",
+        "--write-out",
+        "%{stderr}%{http_code}",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "300",
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        "15",
+        "--url",
+        url,
+    ]);
+    #[cfg(test)]
+    if let Some(ca) = std::env::var_os("AVELIN_MAC_TLS_CA") {
+        ensure!(
+            url.starts_with("https://127.0.0.1:"),
+            "test CA is only scoped to localhost"
+        );
+        command
+            .arg("--cacert")
+            .arg(ca)
+            .args(["--noproxy", "127.0.0.1"]);
+    }
+    let mut child = command
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .spawn()?;
-    let result = (|| -> Result<()> {
-        let mut input = child.stdout.take().context("missing download stream")?;
-        let mut block = [0; 64 * 1024];
-        let mut left = limit;
-        loop {
-            ensure!(!closing.load(Ordering::Acquire), "download cancelled");
-            let n = input.read(&mut block)?;
-            if n == 0 {
-                break;
+    let mut input = child.stdout.take().context("missing download stream")?;
+    let mut status_pipe = child.stderr.take().context("missing response status")?;
+    std::thread::scope(|scope| -> Result<()> {
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        let watcher = scope.spawn(move || -> Result<_> {
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                if closing.load(Ordering::Acquire)
+                    || !matches!(
+                        done.recv_timeout(std::time::Duration::from_millis(100)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    )
+                {
+                    let _ = child.kill();
+                    return Ok(child.wait()?);
+                }
             }
-            left = left
-                .checked_sub(n as u64)
-                .context("download exceeds limit")?;
-            to.write_all(&block[..n])?;
+        });
+        let result = (|| -> Result<()> {
+            let mut block = [0; 64 * 1024];
+            let mut left = limit;
+            loop {
+                ensure!(!closing.load(Ordering::Acquire), "download cancelled");
+                let n = input.read(&mut block)?;
+                if n == 0 {
+                    break;
+                }
+                left = left
+                    .checked_sub(n as u64)
+                    .context("download exceeds limit")?;
+                to.write_all(&block[..n])?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = stop.send(());
         }
+        let status = watcher
+            .join()
+            .map_err(|_| anyhow::anyhow!("download monitor stopped"))??;
+        result?;
+        let mut code = String::new();
+        status_pipe.read_to_string(&mut code)?;
+        ensure!(
+            status.success() && code == "200" && !closing.load(Ordering::Acquire),
+            "HTTPS request failed or cancelled"
+        );
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    result?;
-    ensure!(status.success(), "HTTPS request failed");
-    Ok(())
+    })
 }
 
 fn parse_feed(base: &Manifest, content: &[u8]) -> Result<Option<Release>> {
@@ -365,13 +427,26 @@ pub fn open_upgrade(base: &Manifest, release: &Release, closing: &AtomicBool) ->
     // Launch Services waits in a separate process, so closing the old window
     // doesn't unmount resources while the new installer is using them.
     // No downloaded text is evaluated. Both paths are local positional arguments.
-    let mut waiter = Command::new("/bin/sh")
+    let mut helper = Command::new("/bin/sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        helper.process_group(0);
+    }
+    let mut waiter = helper
+        .current_dir("/")
         .args([
             "-c",
             r#"
             /usr/bin/open -n -W "$1"
             result=$?
-            /usr/bin/hdiutil detach "$2" && /bin/rmdir "$2"
+            for delay in 0 1 2 4; do
+                /bin/sleep "$delay"
+                if /usr/bin/hdiutil detach "$2"; then
+                    /bin/rmdir "$2"
+                    break
+                fi
+            done
             exit "$result"
         "#,
             "avelin-update",

@@ -1,5 +1,7 @@
 # CLI 参数契约
 
+`--target windows` 和 `--target macos` 可放在子命令前后。省略时选用本机平台。下文记录 Windows 参数，Mac 的 `--bundle`、DMG、更新源和维护入口见 [macOS 指南](macos.md)。
+
 CLI 工具预览版本为 `0.1.0-preview.1`。当前源码新增可选组件，配置、Manifest、Plan 与 Receipt 使用 schema `2`，仍读取支持范围内的旧 schema `1`。已发布的同名 `v0.1.0-preview.1` 二进制不含组件能力，不能仅凭版本字符串判断能力；请配套使用当前源码构建的 CLI、runtime 和 worker。Rust 中断恢复凭据有自己的版本，不能据此推断旧记录可恢复。
 
 ## 创建配置

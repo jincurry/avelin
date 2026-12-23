@@ -1,10 +1,11 @@
 # Avelin 文档
 
-当前仅使用 Rust 原生引擎。CLI 的 `build` 将配置、品牌资源及应用发布目录打包为单个 Setup；源码构建与真实进程验收见开发指南。
+在目标系统上使用 Rust CLI。Windows 生成单个 Setup，macOS 生成向导式或拖拽式 DMG。Windows 和 Mac 的部署资源、安装范围和恢复记录独立。
 
 | 文档 | 内容 |
 |---|---|
 | [接入指南](getting-started.md) | 用发布目录、TOML 和品牌资源生成 Rust Setup |
+| [macOS 接入指南](macos.md) | 构建 DMG、品牌安装器、组件、修复、恢复和更新 |
 | [CLI 参数](cli.md) | init/check/build、组件定位、诊断与覆盖保护 |
 | [兼容约定](compatibility.md) | 支持范围、升级、卸载、退出码与恢复边界 |
 | [恢复、修复与组件更改](maintenance.md) | 中断恢复、同版本维护、冲突保留与备份 |

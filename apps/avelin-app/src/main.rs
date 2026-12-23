@@ -1,21 +1,44 @@
+// The macOS installer has its own application bundle and entrypoint. Keeping
+// these modules behind the host boundary also isolates the Win32 link names.
+#[cfg(windows)]
 mod component_selection;
+#[cfg(windows)]
 mod coordinator;
+#[cfg(windows)]
 mod elevation;
+#[cfg(windows)]
 mod execution_files;
+#[cfg(windows)]
 mod failure_report;
+#[cfg(windows)]
 mod gui_stdio;
+#[cfg(windows)]
 mod installed_maintenance;
+#[cfg(windows)]
 mod maintenance;
-#[cfg(feature = "gui")]
+#[cfg(all(windows, feature = "gui"))]
 mod online_update;
+#[cfg(windows)]
 mod preflight;
+#[cfg(windows)]
 mod resources;
+#[cfg(windows)]
 mod runtime_log;
+#[cfg(windows)]
 mod transport;
+#[cfg(windows)]
 mod upgrade;
+#[cfg(windows)]
 use clap::Parser;
+#[cfg(windows)]
 use failure_report::{FailureRecord, TaskEvidence};
 
+#[cfg(not(windows))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("avelin-app is the Windows runtime. Build avelin-mac for macOS.")
+}
+
+#[cfg(windows)]
 fn main() {
     let args = coordinator::Args::parse();
     let graphical = cfg!(feature = "gui") && coordinator::requests_gui(&args);
@@ -89,11 +112,13 @@ fn main() {
     std::process::exit(code);
 }
 
+#[cfg(windows)]
 fn diagnostics_snapshot() -> serde_json::Value {
     serde_json::to_value(runtime_log::snapshot())
         .unwrap_or_else(|error| serde_json::json!({"snapshot_unavailable":error.to_string()}))
 }
 
+#[cfg(windows)]
 fn record_for_error(
     error: &anyhow::Error,
     code: i32,
@@ -136,6 +161,7 @@ fn record_for_error(
     .with_task_locations(gui_context.and_then(|context| context.task_locations.clone()))
 }
 
+#[cfg(windows)]
 fn is_ui_error(error: &anyhow::Error) -> bool {
     #[cfg(feature = "gui")]
     {
@@ -148,6 +174,7 @@ fn is_ui_error(error: &anyhow::Error) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<String>() {
         message.clone()
@@ -158,6 +185,7 @@ fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+#[cfg(windows)]
 fn report_failure(record: &FailureRecord, graphical: bool, english: bool) {
     use std::io::Write;
     let saved = failure_report::save(record);
@@ -197,12 +225,7 @@ fn native_error_dialog(message: &str) -> Result<(), String> {
         Ok(())
     }
 }
-#[cfg(not(windows))]
-fn native_error_dialog(_message: &str) -> Result<(), String> {
-    Err("Native error dialog is only available on Windows".into())
-}
-
-#[cfg(test)]
+#[cfg(all(windows, test))]
 mod tests {
     use super::*;
     #[test]

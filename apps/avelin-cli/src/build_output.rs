@@ -14,6 +14,7 @@ fn create_output(path: &Path) -> Result<File> {
         .with_context(|| format!("create new build output {}", path.display()))
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn copy_new_file(source: &Path, destination: &Path) -> Result<()> {
     let mut source = File::open(source)?;
     let mut output = create_output(destination)?;

@@ -87,14 +87,39 @@ fn corrupt_download_and_existing_destination_are_preserved() -> Result<()> {
 fn mounted_download() -> Result<()> {
     let path = |key: &str| PathBuf::from(std::env::var_os(key).expect("fixture path"));
     let base = inspect_image(&path("AVELIN_MAC_BASE_FIXTURE"))?;
-    let release = parse_feed(&base, &fs::read(path("AVELIN_MAC_FEED_FIXTURE"))?)?
-        .context("no newer version")?;
+    let release = check(&base)?.context("no newer version")?;
+    let expected = fs::read(path("AVELIN_MAC_FEED_FIXTURE"))?;
+    assert_eq!(
+        serde_json::to_value(&release)?,
+        serde_json::from_slice::<serde_json::Value>(&expected)?
+    );
+    assert_eq!(
+        hash_file(&path("AVELIN_MAC_SETUP_FIXTURE"))?,
+        release.sha256
+    );
     let output = path("AVELIN_MAC_DOWNLOAD_DESTINATION");
-    download_with(&base, &release, &output, |out| {
-        let mut input = fs::File::open(path("AVELIN_MAC_SETUP_FIXTURE"))?;
-        std::io::copy(&mut input, out)?;
-        Ok(())
-    })?;
+    download(&base, &release, &output)?;
     assert_eq!(hash_file(&output)?, release.sha256);
+    let mut other = base.clone();
+    let url = &base.updates.as_ref().unwrap().feed_url;
+    other.updates.as_mut().unwrap().feed_url = url.replace("/stable.json", "/redirect");
+    assert!(
+        check(&other).is_err(),
+        "redirect body was accepted as a feed"
+    );
+    let closing = AtomicBool::new(false);
+    other.updates.as_mut().unwrap().feed_url = url.replace("/stable.json", "/slow");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            closing.store(true, Ordering::Release);
+        });
+        let start = std::time::Instant::now();
+        assert!(check_cancel(&other, &closing).is_err());
+        assert!(
+            closing.load(Ordering::Acquire) && start.elapsed().as_millis() < 1900,
+            "cancellation did not interrupt the blocked read"
+        );
+    });
     Ok(())
 }

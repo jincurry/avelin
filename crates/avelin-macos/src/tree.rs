@@ -12,7 +12,14 @@ fn field(hash: &mut Sha256, data: &[u8]) {
     hash.update(data);
 }
 
-fn visit(base: &Path, path: &Path, depth: usize, hash: &mut Sha256, size: &mut u64) -> Result<()> {
+fn visit(
+    base: &Path,
+    path: &Path,
+    depth: usize,
+    hash: &mut Sha256,
+    size: &mut u64,
+    partial: bool,
+) -> Result<()> {
     ensure!(depth <= 128, "bundle nesting exceeds limit");
     let meta = fs::symlink_metadata(path)?;
     let rel = path.strip_prefix(base)?;
@@ -31,10 +38,13 @@ fn visit(base: &Path, path: &Path, depth: usize, hash: &mut Sha256, size: &mut u
                 _ => anyhow::bail!("unsafe link in bundle: {}", rel.display()),
             }
         }
-        ensure!(
-            path.canonicalize()?.starts_with(base),
-            "link escapes the application"
-        );
+        match path.canonicalize() {
+            Ok(resolved) => ensure!(resolved.starts_with(base), "link escapes the application"),
+            // A removed file may leave an unchanged framework alias dangling.
+            // This exception never applies to a package or newly installed app.
+            Err(e) if partial && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         hash.update(b"L");
         field(
             hash,
@@ -57,7 +67,7 @@ fn visit(base: &Path, path: &Path, depth: usize, hash: &mut Sha256, size: &mut u
         let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            visit(base, &entry.path(), depth + 1, hash, size)?;
+            visit(base, &entry.path(), depth + 1, hash, size, partial)?;
         }
     } else {
         ensure!(meta.is_file(), "unsupported node: {}", rel.display());
@@ -72,6 +82,16 @@ fn visit(base: &Path, path: &Path, depth: usize, hash: &mut Sha256, size: &mut u
 }
 
 pub fn tree_hash(path: &Path) -> Result<(String, u64)> {
+    hash_tree(path, false)
+}
+
+/// Only for incomplete pre-repair snapshots. The engine also compares every
+/// remaining entry with the original package before accepting this digest.
+pub(super) fn repair_snapshot(path: &Path) -> Result<(String, u64)> {
+    hash_tree(path, true)
+}
+
+fn hash_tree(path: &Path, partial: bool) -> Result<(String, u64)> {
     ensure!(
         fs::symlink_metadata(path)?.is_dir(),
         "expected a real application directory"
@@ -80,7 +100,7 @@ pub fn tree_hash(path: &Path) -> Result<(String, u64)> {
     let mut hash = Sha256::new();
     hash.update(b"avelin-macos-tree-v1");
     let mut bytes = 0;
-    visit(&base, &base, 0, &mut hash, &mut bytes)?;
+    visit(&base, &base, 0, &mut hash, &mut bytes, partial)?;
     Ok((format!("{:x}", hash.finalize()), bytes))
 }
 
@@ -106,6 +126,11 @@ pub fn copy_bundle(source: &Path, destination: &Path) -> Result<()> {
         for entry in fs::read_dir(source)? {
             let entry = entry?;
             let to = destination.join(entry.file_name());
+            #[cfg(unix)]
+            if entry.file_type()?.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(entry.path())?, to)?;
+                continue;
+            }
             if entry.file_type()?.is_dir() {
                 copy_bundle(&entry.path(), &to)?;
             } else {

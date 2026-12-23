@@ -1,0 +1,29 @@
+schema_version = 2
+
+[app]
+id = "org.example.notes"
+name = "Example Notes"
+version = "1.0.0"
+
+[macos]
+bundle = "Notes.app"
+mode = "installer"
+architectures = ["arm64"]
+
+[ui]
+locale = "auto"
+fallback_locale = "en-US"
+theme = "light"
+accent_color = "#176955"
+
+# The following sections are optional. Use your own apps and HTTPS endpoint.
+# [[macos.components]]
+# id = "tools"
+# bundle = "Notes Tools.app"
+# label = "Notes Tools"
+# description = "Additional app"
+# default_selected = false
+#
+# [macos.updates]
+# feed_url = "https://updates.example.org/notes/mac.json"
+# channel = "stable"

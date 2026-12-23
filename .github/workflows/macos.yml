@@ -39,7 +39,7 @@ jobs:
             mac-arm64-v1-${{ hashFiles('Cargo.lock') }}-
             mac-arm64-v1-
       - name: Build the command line and native installer
-        run: cargo build --locked -p avelin-cli -p avelin-mac --bins
+        run: cargo build --locked --workspace --bins
       - name: Test configuration, transactions and maintenance
         run: |
           cargo test --locked -p avelin-cli --bin avelin-cli
@@ -48,12 +48,12 @@ jobs:
       - name: Mount both disk image formats and exercise the installed apps
         run: python3 tests/harness/macos-acceptance.py target/debug
       - name: Test shared Mac interactions
-        run: cargo test --locked -p avelin-ui --lib macos
+        run: cargo test --locked -p avelin-ui --lib mac_
       - name: Preserve the paired Mac developer tools
         run: |
           mkdir -p target/kit/bin
           cp target/debug/avelin-cli target/debug/avelin-mac target/kit/bin
-          cp LICENSE NOTICE.md target/kit
+          cp LICENSE NOTICE.md docs/macos.md target/kit
           tar -C target/kit -czf target/avelin-macos-arm64-dev.tar.gz .
           cd target
           shasum -a 256 avelin-macos-arm64-dev.tar.gz > avelin-macos-arm64-dev.tar.gz.sha256

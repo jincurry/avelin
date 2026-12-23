@@ -1,8 +1,14 @@
 # 架构与代码导览
 
-当前采用 GPUI Kit + Rust 协调层与独立 Rust worker，生成离线单 EXE。GUI 和静默入口、应用配置及持久模型共用。
+CLI 通过 `platform.rs` 选择宿主并拆分配置。两个平台共享产品参数、品牌、操作类型、进度和界面命令，按各自系统的部署单位实现构包和事务。公共层无需加载 Windows 注册表或 Apple 工具。
 
-## 执行路径
+## macOS 执行路径
+
+1. `apps/avelin-cli/src/mac.rs` 读取完整应用包，检查 Info.plist、Mach-O、架构与链接。拖拽镜像只带原应用和 Applications 链接。向导镜像把清单和各组件放入独立安装器的资源目录。
+2. `apps/avelin-mac` 根据安装记录选择操作，GPUI 主线程通过共享 UiBridge 把确认操作交给工作线程，静默入口使用同一 Rust 引擎。两者均在当前用户下执行。
+3. `crates/avelin-macos` 以完整应用为部署单位，按产品互斥。检查、暂存、排他移动与备份均在用户目录中完成。提交标记决定中断后回退或确认。更新入口只交接给新的安装器，由用户再次确认。具体协议见 [Mac 指南](macos.md)。
+
+## Windows 执行路径
 
 ```mermaid
 flowchart LR

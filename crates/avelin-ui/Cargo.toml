@@ -12,6 +12,11 @@ smol = "=2.0.2"
 log = "0.4"
 raw-window-handle = "0.6.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# GPUI's default RustEmbed implementation reads the build host's registry
+# in debug mode. A development DMG must carry its icons to another Mac.
+rust-embed = { version = "8.12.0", features = ["debug-embed"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_WindowsAndMessaging"] }
 

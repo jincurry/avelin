@@ -662,6 +662,7 @@ dependencies = [
  "gpui-kit",
  "log",
  "raw-window-handle",
+ "rust-embed",
  "smol",
  "windows 0.61.3",
 ]

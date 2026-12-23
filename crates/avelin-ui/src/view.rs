@@ -144,6 +144,17 @@ pub fn run_macos_connected(
 
 /// Show the macOS install surface with no deployment channel, then quit.
 pub fn run_macos_smoke(options: UiOptions, duration: Duration) -> Result<(), UiError> {
+    // Validate the icon in the actual packaged runtime. A successful read
+    // alone can be a false positive when CI has the build cache mounted.
+    #[cfg(target_os = "macos")]
+    {
+        let check = gpui_kit::assets::Assets::get("icons/check.svg");
+        if !matches!(check.map(|file| file.data), Some(std::borrow::Cow::Borrowed(bytes)) if !bytes.is_empty())
+        {
+            return Err(UiError("missing embedded macOS checkbox icon".into()));
+        }
+        eprintln!("AVELIN_UI_EMBEDDED_CHECK_ICON");
+    }
     run_inner(options, None, Some(duration), Platform::MacOS, None)
 }
 

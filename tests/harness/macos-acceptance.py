@@ -298,7 +298,7 @@ def verify_download(original_env, base, feed, image, destination, server):
 
 def smoke_window(runtime):
     smoke = subprocess.run([runtime, "--smoke"], capture_output=True, text=True, timeout=30)
-    markers = ["AVELIN_UI_WINDOW_CREATED", "AVELIN_UI_VIEW_RENDER_CALLED",
+    markers = ["AVELIN_UI_EMBEDDED_CHECK_ICON", "AVELIN_UI_WINDOW_CREATED", "AVELIN_UI_VIEW_RENDER_CALLED",
                "AVELIN_UI_SMOKE_TIMEOUT"]
     require(smoke.returncode == 0 and all(m in smoke.stderr for m in markers),
             f"installer window did not render and close successfully: {smoke.stderr}")

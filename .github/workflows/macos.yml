@@ -56,6 +56,11 @@ jobs:
         run: |
           mkdir -p target/kit/bin target/kit/example
           cp target/debug/avelin-cli target/debug/avelin-mac target/kit/bin
+          # The kit must not read a registry directory on the build machine.
+          if LC_ALL=C grep -aFq "$HOME/" target/kit/bin/*; then
+            echo "A Mac tool contains the build user's home directory"
+            exit 1
+          fi
           cp examples/macos/{avelin.toml,nimbus.toml,nimbus.m,build-demo.py} target/kit/example
           cp examples/nimbus/branding/nimbus.png target/kit/example
           python3 target/kit/example/build-demo.py --cli target/kit/bin/avelin-cli --output target/demo
